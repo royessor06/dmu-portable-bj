@@ -1,0 +1,6 @@
+{
+  "name": "DMU Portable Bénin",
+  "description": "Carnet d'urgence médicale QR signé cryptographiquement (ES256) et parcours hospitalier hors-ligne (Tri, Constantes, Médecin, OTP & Bris de glace) conforme HL7 FHIR R4.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

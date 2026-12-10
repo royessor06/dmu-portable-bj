@@ -1,0 +1,602 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Profil applicatif d'un utilisateur authentifié (sans champ RBAC client).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "activeEstablishment": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "activeEstablishment", "createdAt", "updatedAt"]
+    },
+    "AdminAccount": {
+      "title": "AdminAccount",
+      "description": "Compte administrateur autorisé pour la supervision.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "PatientDoc": {
+      "title": "PatientDoc",
+      "description": "Dossier médical unique et carte vitale d'urgence du patient DMU Portable Bénin.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "imu": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 40,
+          "pattern": "^IMU-BJ-[0-9]{4}-[0-9]{4,8}$"
+        },
+        "npi": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "nom": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "prenom": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "dateNaissance": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 16
+        },
+        "sexe": {
+          "type": "string",
+          "enum": ["F", "M"]
+        },
+        "adresse": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "telephone": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "groupeSanguin": {
+          "type": "string",
+          "enum": ["O+", "O-", "A+", "A-", "B+", "B-", "AB+", "AB-"]
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "photoHash": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "allergies": {
+          "type": "array",
+          "description": "Liste bornée des allergies critiques (max 20)."
+        },
+        "pathologies": {
+          "type": "array",
+          "description": "Liste bornée des pathologies chroniques (max 20)."
+        },
+        "vaccinations": {
+          "type": "array",
+          "description": "Liste bornée des vaccinations (max 30)."
+        },
+        "traitementsActifs": {
+          "type": "array",
+          "description": "Liste bornée des traitements actifs (max 30)."
+        },
+        "contactsUrgence": {
+          "type": "array",
+          "description": "Contacts de secours (max 5)."
+        },
+        "couverture": {
+          "type": "object"
+        },
+        "antecedentsComplets": {
+          "type": "array",
+          "description": "Historique clinique protégé par OTP / bris de glace (max 40)."
+        },
+        "hospitalisations": {
+          "type": "array",
+          "description": "Hospitalisations antérieures (max 40)."
+        },
+        "chirurgies": {
+          "type": "array",
+          "description": "Chirurgies antérieures (max 30)."
+        },
+        "compteActive": {
+          "type": "boolean"
+        },
+        "derniereMaj": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "imu",
+        "nom",
+        "prenom",
+        "dateNaissance",
+        "sexe",
+        "groupeSanguin",
+        "photoHash",
+        "allergies",
+        "pathologies",
+        "traitementsActifs",
+        "contactsUrgence",
+        "couverture",
+        "antecedentsComplets",
+        "derniereMaj",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StaffMemberDoc": {
+      "title": "StaffMemberDoc",
+      "description": "Personnel de santé et agents pré-enregistrés par l'administration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "identifiant": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 40
+        },
+        "nomComplet": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "patient",
+            "accueil",
+            "infirmier",
+            "medecin",
+            "laborantin",
+            "pharmacien",
+            "admin_etablissement",
+            "admin_national"
+          ]
+        },
+        "etablissement": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "service": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "numeroOrdre": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "compteActive": {
+          "type": "boolean"
+        },
+        "actif": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "identifiant",
+        "nomComplet",
+        "role",
+        "etablissement",
+        "service",
+        "compteActive",
+        "actif",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EpisodeDoc": {
+      "title": "EpisodeDoc",
+      "description": "Épisode de soins hospitalier (Accueil/Tri -> Infirmier -> Médecin -> Pharmacie).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "patientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientImu": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 40
+        },
+        "etablissement": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "arriveeAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "priorite": {
+          "type": "string",
+          "enum": ["URGENCE_VITALE", "CIRCUIT_STANDARD"]
+        },
+        "statut": {
+          "type": "string",
+          "enum": ["TRIAGE", "ATTENTE_CONSTANTES", "ATTENTE_MEDECIN", "EN_CONSULTATION", "CLOTURE"]
+        },
+        "motifArrivee": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "couvertureVerifiee": {
+          "type": "boolean"
+        },
+        "triPar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "vitals": {
+          "type": "object"
+        },
+        "consultation": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "patientId",
+        "patientImu",
+        "etablissement",
+        "arriveeAt",
+        "priorite",
+        "statut",
+        "motifArrivee",
+        "couvertureVerifiee",
+        "triPar",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LabResultDoc": {
+      "title": "LabResultDoc",
+      "description": "Demande d'analyse biologique ou imagerie et résultat validé par le laborantin.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "patientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "patientImu": { "type": "string", "minLength": 6, "maxLength": 40 },
+        "episodeId": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "examen": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "categorie": { "type": "string", "enum": ["Biologie", "Imagerie", "Analyse diverse"] },
+        "statut": { "type": "string", "enum": ["Demandé", "Résultat disponible"] },
+        "demandePar": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "demandeAt": { "type": "string", "maxLength": 40 },
+        "resultat": { "type": "string", "maxLength": 600 },
+        "conclusion": { "type": "string", "maxLength": 400 },
+        "laborantinNom": { "type": "string", "maxLength": 120 },
+        "resultatAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "patientId",
+        "patientImu",
+        "episodeId",
+        "examen",
+        "categorie",
+        "statut",
+        "demandePar",
+        "demandeAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppointmentDoc": {
+      "title": "AppointmentDoc",
+      "description": "Rendez-vous programmé pour le patient dans un établissement.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "patientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "patientImu": { "type": "string", "minLength": 6, "maxLength": 40 },
+        "etablissement": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "service": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "medecinNom": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "dateHeure": { "type": "string", "minLength": 8, "maxLength": 40 },
+        "motif": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "statut": { "type": "string", "enum": ["Planifié", "Confirmé", "Honoré", "Annulé"] },
+        "creePar": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "patientId",
+        "patientImu",
+        "etablissement",
+        "service",
+        "medecinNom",
+        "dateHeure",
+        "motif",
+        "statut",
+        "creePar",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OtpConsentDoc": {
+      "title": "OtpConsentDoc",
+      "description": "Code d'autorisation à 6 chiffres à usage unique généré par le patient.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "patientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientImu": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 40
+        },
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[0-9]{6}$"
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "expiresAtMs": {
+          "type": "number"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "used": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "patientId",
+        "patientImu",
+        "code",
+        "createdAtMs",
+        "expiresAtMs",
+        "revoked",
+        "used",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLogDoc": {
+      "title": "AuditLogDoc",
+      "description": "Journal de traçabilité immuable append-only.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "patientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientImu": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 40
+        },
+        "timestamp": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "acteurNom": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "acteurRole": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "etablissement": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "QR_OFFLINE",
+            "OTP",
+            "BRIS_DE_GLACE",
+            "MISE_A_JOUR_QR",
+            "REVOCATION_OTP",
+            "RESULTAT_LABO",
+            "DELIVRANCE_PHARMACIE",
+            "CREATION_PATIENT",
+            "ADMINISTRATION"
+          ]
+        },
+        "motif": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "prevHash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "hash": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "patientId",
+        "patientImu",
+        "timestamp",
+        "acteurNom",
+        "acteurRole",
+        "etablissement",
+        "mode",
+        "motif",
+        "prevHash",
+        "hash",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profil utilisateur authentifié et établissement actif."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminAccount" },
+      "description": "Liste des administrateurs habilités."
+    },
+    "/patients/{patientId}": {
+      "schema": { "$ref": "#/entities/PatientDoc" },
+      "description": "Dossiers médicaux uniques des patients."
+    },
+    "/staffMembers/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffMemberDoc" },
+      "description": "Personnel hospitalier pré-enregistré et habilitations."
+    },
+    "/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/EpisodeDoc" },
+      "description": "Épisodes hospitaliers (Accueil -> Infirmier -> Médecin -> Pharmacie)."
+    },
+    "/labResults/{labId}": {
+      "schema": { "$ref": "#/entities/LabResultDoc" },
+      "description": "Demandes et résultats d'analyses biologiques et imagerie."
+    },
+    "/appointments/{appointmentId}": {
+      "schema": { "$ref": "#/entities/AppointmentDoc" },
+      "description": "Rendez-vous médicaux planifiés."
+    },
+    "/otpConsents/{otpId}": {
+      "schema": { "$ref": "#/entities/OtpConsentDoc" },
+      "description": "Codes de consentement à 6 chiffres."
+    },
+    "/auditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditLogDoc" },
+      "description": "Journal de traçabilité immuable append-only."
+    }
+  }
+}
