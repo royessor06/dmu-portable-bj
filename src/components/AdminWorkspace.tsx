@@ -78,6 +78,7 @@ export function AdminWorkspace({
   const [service, setService] = useState('Médecine générale');
   const [etablissement, setEtablissement] = useState(activeEstablishment);
   const [numeroOrdre, setNumeroOrdre] = useState('');
+  const [email, setEmail] = useState('');
   const [createdBanner, setCreatedBanner] = useState<string | null>(null);
 
   async function handleCreateStaff(e: React.FormEvent) {
@@ -96,6 +97,7 @@ export function AdminWorkspace({
         ? 'PHARM'
         : 'ADM';
     const identifiant = `${prefix}-BJ-${String(Math.floor(100 + Math.random() * 899))}`;
+    const normalizedEmail = email.trim().toLowerCase() || undefined;
     const member: StaffAccount = {
       id: `STF-${Date.now().toString().slice(-5)}`,
       identifiant,
@@ -104,15 +106,19 @@ export function AdminWorkspace({
       etablissement: isNational ? etablissement : activeEstablishment,
       service: service.trim() || 'Service général',
       numeroOrdre: numeroOrdre.trim() || undefined,
-      compteActive: true,
+      email: normalizedEmail,
+      compteActive: false,
       actif: true,
     };
     await onUpsertStaff(member, true);
     setCreatedBanner(
-      `Compte professionnel pré-enregistré pour ${member.nomComplet} — Matricule : ${identifiant}.`,
+      normalizedEmail
+        ? `Compte pré-enregistré pour ${member.nomComplet} — Matricule : ${identifiant}. L’adresse ${normalizedEmail} est habilitée pour ce rôle.`
+        : `Compte pré-enregistré pour ${member.nomComplet} — Matricule : ${identifiant}. Le professionnel devra activer son mot de passe depuis l’écran de connexion.`,
     );
     setNomComplet('');
     setNumeroOrdre('');
+    setEmail('');
   }
 
   async function toggleStaffActive(member: StaffAccount) {
@@ -287,6 +293,22 @@ export function AdminWorkspace({
               />
             </div>
 
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Adresse e-mail Google professionnelle (optionnel)
+              </label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Ex : dr.hounkpatin@gmail.com"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Verrouille la connexion Google de cette adresse uniquement sur le rôle sélectionné.
+              </p>
+            </div>
+
             <button
               type="submit"
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
@@ -321,19 +343,25 @@ export function AdminWorkspace({
                       <td className="py-2.5 pr-3">
                         <div className="font-semibold text-slate-900">{s.nomComplet}</div>
                         <div className="text-slate-500">{s.etablissement}</div>
+                        {s.email && (
+                          <div className="font-mono text-[11px] text-teal-700">{s.email}</div>
+                        )}
                       </td>
                       <td className="py-2.5 pr-3">
                         <div className="font-medium text-slate-800">{ROLE_LABELS[s.role]}</div>
                         <div className="text-slate-500">{s.service}</div>
                       </td>
                       <td className="py-2.5 pr-3 whitespace-nowrap">
-                        <span
+                        <div
                           className={`font-semibold ${
                             s.actif ? 'text-teal-700' : 'text-red-700'
                           }`}
                         >
                           {s.actif ? 'Habilité' : 'Suspendu'}
-                        </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {s.compteActive ? 'Activé' : 'À activer'}
+                        </div>
                       </td>
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <button

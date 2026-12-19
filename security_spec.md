@@ -1,24 +1,24 @@
-# Spécification de Sécurité Firestore — DMU Portable Bénin
+# Security Specification — DMU Portable Bénin (Multi-User RBAC)
 
-## 1. Invariants de données
+## 1. Data Invariants
+1. **Zero Self-Assigned Roles**: Roles (`patient`, `accueil`, `infirmier`, `medecin`, `laborantin`, `pharmacien`, `admin_etablissement`, `admin_national`) live exclusively in `/authorizations/{authEmail}` and `/admins/{uid}`. Users can never create or elevate their own authorization document.
+2. **Establishment Isolation for Local Admins**: An `admin_etablissement` can only manage staff, authorizations, and supervision records strictly belonging to their own `etablissement`, and can never grant or edit `admin_national`.
+3. **Patient Read-Only Clinical History**: A `patient` can only read their own record (`imu == auth.identifiant`) and can only update `telephone`, `adresse`, `contactsUrgence`, `derniereMaj`, `updatedAt`. They cannot alter allergies, pathologies, treatments, or blood group.
+4. **Atomic Clinical Access Grants (OTP / Bris de Glace)**: A `medecin` creating or renewing an `/accessGrants/{grantId}` document MUST atomically create a corresponding immutable `/auditLogs/{auditId}` entry in the same Firestore batch (`existsAfter`). Closing a consultation or modifying clinical patient history requires an active unexpired `/accessGrants/GRANT-{imu}-{doctorUid}`.
+5. **Immutable Validated Consultations & Pharmacy Confinement**: Once an episode reaches `statut == 'CLOTURE'`, diagnosis and prescription items cannot be altered or deleted. A `pharmacien` can only append `delivrancePharmacie` while proving `consultation.id`, `consultation.diagnostic`, and `consultation.ordonnance` remain unchanged.
+6. **Immutable Append-Only Audit Chain**: `/auditLogs/{auditId}` forbids `update` and `delete` for every actor, including national administrators.
+7. **Verified Identity & Strict Timestamps**: Every authenticated read/write requires `request.auth.token.email_verified == true`. All `createdAt`/`updatedAt` timestamps must equal `request.time`.
 
-1. **Isolation stricte des dossiers et PII (`patients`)** : Un dossier patient ne peut être lu, listé, créé ou mis à jour que par son propriétaire (`ownerId == request.auth.uid`) avec email vérifié (`request.auth.token.email_verified == true`), ou par un administrateur déclaré dans `/admins/{uid}`. Aucune lecture globale `isSignedIn()` n'est autorisée.
-2. **Intégrité relationnelle (`episodes`, `otpConsents`, `auditLogs`)** : Aucun épisode, consentement OTP ou événement d'audit ne peut être créé sans que le document parent `/patients/{patientId}` existe et appartienne au même `ownerId`.
-3. **Verrouillage des états terminaux** : Un épisode dont `statut == 'CLOTURE'` et un consentement OTP dont `revoked == true || used == true` ne peuvent plus être modifiés côté client (hors administrateur).
-4. **Journal d'audit immuable (`auditLogs`)** : Les journaux d'audit sont strictement *append-only* (`allow update, delete: if false;`).
-5. **Intégrité temporelle & anti-empoisonnement** : Tous les horodatages `createdAt` / `updatedAt` sont validés via `request.time`. Tous les IDs respectent `^[a-zA-Z0-9_\-]+$` et toutes les chaînes/listes sont bornées en taille.
-
-## 2. Les 12 charges malveillantes ("Dirty Dozen")
-
-1. **Usurpation d'identité (`ownerId` falsifié)** : Création d'un document `patients` avec `ownerId != request.auth.uid`. → Rejeté (`PERMISSION_DENIED`).
-2. **Champ fantôme ("Shadow Update")** : Ajout d'un champ non autorisé `isVerified: true` lors de la création ou mise à jour d'un patient. → Rejeté par `keys().hasOnly(...)` / `affectedKeys().hasOnly(...)`.
-3. **Escalade de privilèges (`role: "admin"` sur `/users/{uid}`)** : Tentative d'ajouter un champ `role` ou `isAdmin` dans `/users/{uid}`. → Rejeté.
-4. **Email non vérifié** : Écriture par un utilisateur avec `email_verified: false`. → Rejeté.
-5. **Lecture PII par un tiers** : Requête `get` ou `list` sur `/patients` par un utilisateur authentifié non propriétaire. → Rejeté.
-6. **Requête `list` sans filtre propriétaire** : Requête `collection('patients')` sans clause `where('ownerId', '==', uid)`. → Rejeté par `allow list` vérifiant `resource.data.ownerId == request.auth.uid`.
-7. **Épisode orphelin** : Création d'un document `episodes` référençant un `patientId` inexistant ou appartenant à un autre utilisateur. → Rejeté par `exists()` + `get()`.
-8. **Court-circuit d'état terminal** : Tentative de réouverture ou modification d'un épisode déjà `CLOTURE`. → Rejeté.
-9. **Altération du journal d'audit** : Tentative de `update` ou `delete` sur `/auditLogs/{auditId}`. → Rejeté (`if false`).
-10. **Réutilisation d'OTP révoqué** : Tentative de passer `used: true` sur un OTP déjà `revoked: true`. → Rejeté.
-11. **Empoisonnement d'ID ou dépassement de taille** : ID contenant `/` ou `> 128` caractères, ou liste `allergies` > 20 éléments / chaîne `motif` > 400 caractères. → Rejeté.
-12. **Falsification d'horodatage (`createdAt`)** : Envoi d'une date arbitraire à la place de `request.time`. → Rejeté.
+## 2. The "Dirty Dozen" Attack Payloads (All Must Return PERMISSION_DENIED)
+1. **Self-Privilege Escalation**: Non-admin user tries to create `/authorizations/attacker@example.com` with `role: "admin_national"`.
+2. **Cross-Establishment Admin Spoof**: `admin_etablissement` at CHIC tries to grant a doctor role at CNHU-HKM.
+3. **Unverified Admin Email Spoof**: Caller claims `email: "savyroyessor@gmail.com"` with `email_verified: false`.
+4. **Patient Medical History Tampering**: Patient tries to remove `"Pénicilline"` from their own `allergies` array.
+5. **Cross-Patient PII Read**: Patient `IMU-BJ-2026-004819` tries to read `patients/IMU-BJ-2026-007312`.
+6. **Receptionist Diagnosis Injection**: `accueil` tries to update `allergies` or `antecedentsComplets` on a patient document.
+7. **Unlogged Bris de Glace**: `medecin` tries to create `/accessGrants/GRANT-IMU-BJ-2026-004819-doc1` without creating the referenced `/auditLogs/{auditLogId}` in the same batch.
+8. **Doctor Clinical Write Without Access Grant**: `medecin` tries to close a consultation on `/episodes/{id}` without an active `/accessGrants` doc.
+9. **Pharmacist Diagnosis Tampering**: `pharmacien` modifies `consultation.diagnostic` while submitting `delivrancePharmacie`.
+10. **Shadow Field Injection**: Authenticated user appends `isAdmin: true` or `bypassAudit: true` to a `patients` or `users` write.
+11. **Audit Log Deletion / Mutation**: National admin tries to `update` or `delete` an entry in `/auditLogs/{id}`.
+12. **Path / ID Poisoning & Timestamp Forgery**: Caller writes an oversized ID (>128 chars) or backdates `createdAt` instead of `request.time`.

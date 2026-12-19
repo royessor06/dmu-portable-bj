@@ -67,6 +67,7 @@ export interface PatientRecord {
   hospitalisations: string[];
   chirurgies: string[];
   compteActive: boolean;
+  email?: string;
   derniereMaj: string;
 }
 
@@ -78,9 +79,29 @@ export interface StaffAccount {
   etablissement: string;
   service: string;
   numeroOrdre?: string;
+  email?: string;
   compteActive: boolean;
   actif: boolean;
-  motDePasseHash?: string;
+}
+
+export interface UserAuthorization {
+  email: string;
+  role: ActorRole;
+  identifiant: string;
+  nomComplet: string;
+  etablissement: string;
+  actif: boolean;
+  grantedByUid?: string;
+}
+
+export interface AccessGrantRecord {
+  id: string;
+  patientImu: string;
+  doctorUid: string;
+  doctorEmail: string;
+  mode: 'OTP' | 'BRIS_DE_GLACE';
+  motif: string;
+  expiresAtMs: number;
 }
 
 export interface QrPayload {

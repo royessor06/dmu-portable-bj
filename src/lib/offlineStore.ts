@@ -62,6 +62,16 @@ export function saveLocalOtps(otps: OtpConsent[]): void {
   localStorage.setItem(OTP_LOCAL_KEY, JSON.stringify(otps));
 }
 
+export function clearLocalCache(): void {
+  try {
+    localStorage.removeItem(CACHE_KEY);
+    localStorage.removeItem(QUEUE_KEY);
+    localStorage.removeItem(OTP_LOCAL_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function evaluateCriticalVitals(params: {
   taSystolique: number;
   taDiastolique: number;

@@ -14,6 +14,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import type {
+  ActorRole,
   AppointmentRecord,
   AuditEventRecord,
   CareEpisode,
@@ -24,21 +25,30 @@ import type {
   PatientRecord,
   PharmacyDispensation,
   StaffAccount,
+  UserAuthorization,
   VitalsEntry,
 } from '../types/dmu';
 import {sha256HexClient} from './cryptoDmu';
 import {db, handleFirestoreError, OperationType} from './firebase';
 
-export function patientDocId(uid: string, imu: string): string {
-  const safeUid = uid.replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 12);
-  const safeImu = imu.replace(/[^a-zA-Z0-9_\-]/g, '');
-  return `${safeUid}-${safeImu}`.slice(0, 128);
+const BOOTSTRAPPED_NATIONAL_ADMIN_EMAIL = 'savyroyessor@gmail.com';
+
+export function normalizeEmailId(email: string): string {
+  return email.trim().toLowerCase();
 }
 
-export function staffDocId(uid: string, identifiant: string): string {
-  const safeUid = uid.replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 12);
-  const safeId = identifiant.replace(/[^a-zA-Z0-9_\-]/g, '');
-  return `${safeUid}-${safeId}`.slice(0, 128);
+export function patientDocId(imu: string): string {
+  return imu.replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 128);
+}
+
+export function staffDocId(identifiant: string): string {
+  return identifiant.replace(/[^a-zA-Z0-9_\-]/g, '').slice(0, 128);
+}
+
+export function doctorGrantDocId(patientImu: string, doctorUid: string): string {
+  const safeImu = patientImu.replace(/[^a-zA-Z0-9_\-]/g, '');
+  const safeUid = doctorUid.replace(/[^a-zA-Z0-9_\-]/g, '');
+  return `GRANT-${safeImu}-${safeUid}`.slice(0, 128);
 }
 
 export function otpDocId(patientImu: string, createdAtMs: number): string {
@@ -92,6 +102,7 @@ function buildSanitizedPatientDoc(uid: string, p: PatientRecord, includeCreatedA
   };
   if (p.npi) docData.npi = clampString(p.npi, 20);
   if (p.telephone) docData.telephone = clampString(p.telephone, 32);
+  if (p.email) docData.email = normalizeEmailId(p.email).slice(0, 160);
   if (p.photoUrl) docData.photoUrl = clampString(p.photoUrl, 256);
   if (includeCreatedAt) {
     docData.createdAt = serverTimestamp();
@@ -99,8 +110,143 @@ function buildSanitizedPatientDoc(uid: string, p: PatientRecord, includeCreatedA
   return docData;
 }
 
+export async function resolveGoogleAuthorization(
+  user: User,
+): Promise<
+  | {authorized: true; authorization: UserAuthorization}
+  | {authorized: false; error: string}
+> {
+  const email = normalizeEmailId(user.email || '');
+  if (!email || !user.emailVerified) {
+    return {
+      authorized: false,
+      error: 'Votre compte Google doit disposer d’une adresse e-mail vérifiée.',
+    };
+  }
+
+  const authRef = doc(db, 'authorizations', email);
+  let snap;
+  try {
+    snap = await getDoc(authRef);
+  } catch (err) {
+    console.error('Authorization lookup error:', err);
+    return {
+      authorized: false,
+      error:
+        'Impossible de vérifier votre habilitation. Vérifiez votre connexion ou contactez l’administration.',
+    };
+  }
+
+  if (snap.exists()) {
+    const data = snap.data();
+    if (!data.actif) {
+      return {
+        authorized: false,
+        error:
+          'Votre habilitation Google a été suspendue. Contactez l’administrateur de votre établissement.',
+      };
+    }
+    return {
+      authorized: true,
+      authorization: {
+        email: data.email,
+        role: data.role as ActorRole,
+        identifiant: data.identifiant,
+        nomComplet: data.nomComplet,
+        etablissement: data.etablissement,
+        actif: Boolean(data.actif),
+        grantedByUid: data.grantedByUid,
+      },
+    };
+  }
+
+  // Bootstrapped National Admin (sole initial authority allowed by Firestore rules)
+  if (email === BOOTSTRAPPED_NATIONAL_ADMIN_EMAIL) {
+    const bootstrapped: UserAuthorization = {
+      email,
+      role: 'admin_national',
+      identifiant: 'ADM-NAT-01',
+      nomComplet: clampString(user.displayName || 'Administrateur National DMU', 120),
+      etablissement: 'Ministère de la Santé — ANSS',
+      actif: true,
+      grantedByUid: user.uid,
+    };
+    try {
+      await setDoc(authRef, {
+        ...bootstrapped,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      const adminRef = doc(db, 'admins', user.uid);
+      const adminSnap = await getDoc(adminRef);
+      if (!adminSnap.exists()) {
+        await setDoc(adminRef, {
+          uid: user.uid,
+          email,
+          createdAt: serverTimestamp(),
+        });
+      }
+      return {authorized: true, authorization: bootstrapped};
+    } catch (err) {
+      console.error('National admin bootstrap error:', err);
+      return {
+        authorized: false,
+        error: 'Échec de l’initialisation de l’habilitation nationale.',
+      };
+    }
+  }
+
+  return {
+    authorized: false,
+    error:
+      'Compte Google non habilité. Demandez à l’administration de votre établissement de pré-enregistrer votre adresse e-mail professionnelle.',
+  };
+}
+
+export async function fsUpsertAuthorization(
+  adminUid: string,
+  authRecord: Omit<UserAuthorization, 'grantedByUid'>,
+): Promise<void> {
+  const email = normalizeEmailId(authRecord.email);
+  if (!/^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$/.test(email)) {
+    return;
+  }
+  const ref = doc(db, 'authorizations', email);
+  let snap;
+  try {
+    snap = await getDoc(ref);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `authorizations/${email}`);
+  }
+
+  const mutableFields = {
+    role: authRecord.role,
+    identifiant: clampString(authRecord.identifiant, 40),
+    nomComplet: clampString(authRecord.nomComplet, 120),
+    etablissement: clampString(authRecord.etablissement, 120),
+    actif: Boolean(authRecord.actif),
+    grantedByUid: adminUid,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (snap.exists()) {
+      await updateDoc(ref, mutableFields);
+    } else {
+      await setDoc(ref, {
+        email,
+        ...mutableFields,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `authorizations/${email}`);
+  }
+}
+
 export async function ensureUserProfileAndSeed(
   user: User,
+  role: ActorRole,
   establishment: string,
   starterPatients: PatientRecord[],
   starterStaff: StaffAccount[],
@@ -129,15 +275,37 @@ export async function ensureUserProfileAndSeed(
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}`);
     }
+  } else {
+    try {
+      await updateDoc(userRef, {
+        activeEstablishment: clampString(establishment, 120),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+    }
+  }
 
-    if (starterPatients.length > 0) {
+  // Only National Admin seeds shared multi-user national pilot records if not yet seeded
+  if (role === 'admin_national' && starterPatients.length > 0) {
+    const firstPatientRef = doc(db, 'patients', patientDocId(starterPatients[0].imu));
+    let firstSnap;
+    try {
+      firstSnap = await getDoc(firstPatientRef);
+    } catch {
+      return;
+    }
+    if (!firstSnap.exists()) {
       const batch = writeBatch(db);
       for (const p of starterPatients.slice(0, 3)) {
-        const pid = patientDocId(user.uid, p.imu);
-        batch.set(doc(db, 'patients', pid), buildSanitizedPatientDoc(user.uid, p, true));
+        const pid = patientDocId(p.imu);
+        batch.set(doc(db, 'patients', pid), {
+          ...buildSanitizedPatientDoc(user.uid, p, true),
+          etablissement: clampString(establishment, 120),
+        });
       }
-      for (const stf of starterStaff.slice(0, 7)) {
-        const sid = staffDocId(user.uid, stf.identifiant);
+      for (const stf of starterStaff.slice(0, 8)) {
+        const sid = staffDocId(stf.identifiant);
         const staffDoc: Record<string, unknown> = {
           ownerId: user.uid,
           identifiant: clampString(stf.identifiant, 40),
@@ -151,10 +319,11 @@ export async function ensureUserProfileAndSeed(
           updatedAt: serverTimestamp(),
         };
         if (stf.numeroOrdre) staffDoc.numeroOrdre = clampString(stf.numeroOrdre, 60);
+        if (stf.email) staffDoc.email = normalizeEmailId(stf.email).slice(0, 160);
         batch.set(doc(db, 'staffMembers', sid), staffDoc);
       }
       for (const ep of starterEpisodes.slice(0, 3)) {
-        const pid = patientDocId(user.uid, ep.patientImu);
+        const pid = patientDocId(ep.patientImu);
         const epData: Record<string, unknown> = {
           ownerId: user.uid,
           patientId: pid,
@@ -174,7 +343,7 @@ export async function ensureUserProfileAndSeed(
         batch.set(doc(db, 'episodes', ep.id), epData);
       }
       for (const lab of starterLabResults.slice(0, 2)) {
-        const pid = patientDocId(user.uid, lab.patientImu);
+        const pid = patientDocId(lab.patientImu);
         const labDoc: Record<string, unknown> = {
           ownerId: user.uid,
           patientId: pid,
@@ -195,7 +364,7 @@ export async function ensureUserProfileAndSeed(
         batch.set(doc(db, 'labResults', lab.id), labDoc);
       }
       for (const rdv of starterAppointments.slice(0, 2)) {
-        const pid = patientDocId(user.uid, rdv.patientImu);
+        const pid = patientDocId(rdv.patientImu);
         batch.set(doc(db, 'appointments', rdv.id), {
           ownerId: user.uid,
           patientId: pid,
@@ -212,7 +381,7 @@ export async function ensureUserProfileAndSeed(
         });
       }
       for (const aud of starterAudits.slice(0, 3)) {
-        const pid = patientDocId(user.uid, aud.patientImu);
+        const pid = patientDocId(aud.patientImu);
         const prev = aud.prevHash.padEnd(64, '0').slice(0, 64);
         const hash = aud.hash.padEnd(64, '0').slice(0, 64);
         batch.set(doc(db, 'auditLogs', aud.id), {
@@ -236,20 +405,13 @@ export async function ensureUserProfileAndSeed(
         handleFirestoreError(err, OperationType.WRITE, 'batch-seed-pilot-data');
       }
     }
-  } else {
-    try {
-      await updateDoc(userRef, {
-        activeEstablishment: clampString(establishment, 120),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
-    }
   }
 }
 
-export function subscribeUserWorkspace(
-  uid: string,
+export function subscribeMultiUserWorkspace(
+  role: ActorRole,
+  identifier: string,
+  establishment: string,
   callbacks: {
     onPatients: (patients: PatientRecord[]) => void;
     onStaff: (staff: StaffAccount[]) => void;
@@ -262,13 +424,21 @@ export function subscribeUserWorkspace(
 ): () => void {
   const unsubs: Unsubscribe[] = [];
 
-  const qPatients = query(collection(db, 'patients'), where('ownerId', '==', uid), limit(50));
+  // 1. Patients (role-scoped)
+  const qPatients =
+    role === 'patient'
+      ? query(collection(db, 'patients'), where('imu', '==', identifier), limit(5))
+      : role === 'admin_etablissement'
+      ? query(collection(db, 'patients'), where('etablissement', '==', establishment), limit(50))
+      : query(collection(db, 'patients'), limit(50));
+
   unsubs.push(
     onSnapshot(
       qPatients,
       (snap) => {
         const list = snap.docs.map((d) => {
           const data = d.data();
+          const hideClinical = role === 'accueil' || role === 'pharmacien';
           return {
             imu: data.imu,
             npi: data.npi,
@@ -278,18 +448,19 @@ export function subscribeUserWorkspace(
             sexe: data.sexe,
             adresse: data.adresse || '',
             telephone: data.telephone || '',
+            email: data.email || undefined,
             groupeSanguin: data.groupeSanguin,
             photoUrl: data.photoUrl || '',
             photoHash: data.photoHash,
-            allergies: data.allergies || [],
-            pathologies: data.pathologies || [],
-            vaccinations: data.vaccinations || [],
-            traitementsActifs: data.traitementsActifs || [],
+            allergies: role === 'accueil' ? [] : data.allergies || [],
+            pathologies: hideClinical ? [] : data.pathologies || [],
+            vaccinations: hideClinical ? [] : data.vaccinations || [],
+            traitementsActifs: role === 'accueil' ? [] : data.traitementsActifs || [],
             contactsUrgence: data.contactsUrgence || [],
             couverture: data.couverture,
-            antecedentsComplets: data.antecedentsComplets || [],
-            hospitalisations: data.hospitalisations || [],
-            chirurgies: data.chirurgies || [],
+            antecedentsComplets: hideClinical ? [] : data.antecedentsComplets || [],
+            hospitalisations: hideClinical ? [] : data.hospitalisations || [],
+            chirurgies: hideClinical ? [] : data.chirurgies || [],
             compteActive: Boolean(data.compteActive),
             derniereMaj: data.derniereMaj,
           } as PatientRecord;
@@ -300,170 +471,254 @@ export function subscribeUserWorkspace(
     ),
   );
 
-  const qStaff = query(collection(db, 'staffMembers'), where('ownerId', '==', uid), limit(50));
-  unsubs.push(
-    onSnapshot(
-      qStaff,
-      (snap) => {
-        const list = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            identifiant: data.identifiant,
-            nomComplet: data.nomComplet,
-            role: data.role,
-            etablissement: data.etablissement,
-            service: data.service,
-            numeroOrdre: data.numeroOrdre,
-            compteActive: Boolean(data.compteActive),
-            actif: Boolean(data.actif),
-          } as StaffAccount;
-        });
-        callbacks.onStaff(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'staffMembers'),
-    ),
-  );
+  // 2. StaffMembers (admins only)
+  if (role === 'admin_national' || role === 'admin_etablissement') {
+    const qStaff =
+      role === 'admin_etablissement'
+        ? query(collection(db, 'staffMembers'), where('etablissement', '==', establishment), limit(50))
+        : query(collection(db, 'staffMembers'), limit(50));
+    unsubs.push(
+      onSnapshot(
+        qStaff,
+        (snap) => {
+          const list = snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              identifiant: data.identifiant,
+              nomComplet: data.nomComplet,
+              role: data.role,
+              etablissement: data.etablissement,
+              service: data.service,
+              numeroOrdre: data.numeroOrdre,
+              email: data.email || undefined,
+              compteActive: Boolean(data.compteActive),
+              actif: Boolean(data.actif),
+            } as StaffAccount;
+          });
+          callbacks.onStaff(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'staffMembers'),
+      ),
+    );
+  } else {
+    callbacks.onStaff([]);
+  }
 
-  const qEpisodes = query(collection(db, 'episodes'), where('ownerId', '==', uid), limit(50));
-  unsubs.push(
-    onSnapshot(
-      qEpisodes,
-      (snap) => {
-        const list = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            patientImu: data.patientImu,
-            etablissement: data.etablissement,
-            arriveeAt: data.arriveeAt,
-            priorite: data.priorite,
-            statut: data.statut,
-            motifArrivee: data.motifArrivee,
-            couvertureVerifiee: data.couvertureVerifiee,
-            triPar: data.triPar,
-            vitals: data.vitals,
-            consultation: data.consultation,
-          } as CareEpisode;
-        });
-        callbacks.onEpisodes(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'episodes'),
-    ),
-  );
+  // 3. Episodes
+  if (role !== 'laborantin') {
+    const qEpisodes =
+      role === 'patient'
+        ? query(collection(db, 'episodes'), where('patientImu', '==', identifier), limit(50))
+        : role === 'admin_etablissement'
+        ? query(collection(db, 'episodes'), where('etablissement', '==', establishment), limit(50))
+        : query(collection(db, 'episodes'), limit(50));
 
-  const qLabs = query(collection(db, 'labResults'), where('ownerId', '==', uid), limit(50));
-  unsubs.push(
-    onSnapshot(
-      qLabs,
-      (snap) => {
-        const list = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            episodeId: data.episodeId,
-            patientImu: data.patientImu,
-            examen: data.examen,
-            categorie: data.categorie,
-            statut: data.statut,
-            demandePar: data.demandePar,
-            demandeAt: data.demandeAt,
-            resultat: data.resultat,
-            conclusion: data.conclusion,
-            laborantinNom: data.laborantinNom,
-            resultatAt: data.resultatAt,
-          } as LabExamResult;
-        });
-        callbacks.onLabResults(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'labResults'),
-    ),
-  );
+    unsubs.push(
+      onSnapshot(
+        qEpisodes,
+        (snap) => {
+          const list = snap.docs.map((d) => {
+            const data = d.data();
+            let consultation = data.consultation as ConsultationEntry | undefined;
+            if (role === 'accueil' || role === 'infirmier') {
+              consultation = undefined;
+            } else if (role === 'pharmacien' && consultation) {
+              consultation = {
+                ...consultation,
+                diagnostic: 'Confidentiel (réservé au médecin)',
+                observations: '',
+              };
+            }
+            return {
+              id: d.id,
+              patientImu: data.patientImu,
+              etablissement: data.etablissement,
+              arriveeAt: data.arriveeAt,
+              priorite: data.priorite,
+              statut: data.statut,
+              motifArrivee: data.motifArrivee,
+              couvertureVerifiee: data.couvertureVerifiee,
+              triPar: data.triPar,
+              vitals: role === 'accueil' || role === 'pharmacien' ? undefined : data.vitals,
+              consultation,
+            } as CareEpisode;
+          });
+          callbacks.onEpisodes(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'episodes'),
+      ),
+    );
+  } else {
+    callbacks.onEpisodes([]);
+  }
 
-  const qAppointments = query(collection(db, 'appointments'), where('ownerId', '==', uid), limit(50));
-  unsubs.push(
-    onSnapshot(
-      qAppointments,
-      (snap) => {
-        const list = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            patientImu: data.patientImu,
-            etablissement: data.etablissement,
-            service: data.service,
-            medecinNom: data.medecinNom,
-            dateHeure: data.dateHeure,
-            motif: data.motif,
-            statut: data.statut,
-            creePar: data.creePar,
-          } as AppointmentRecord;
-        });
-        callbacks.onAppointments(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'appointments'),
-    ),
-  );
+  // 4. Lab Results
+  if (
+    role === 'patient' ||
+    role === 'medecin' ||
+    role === 'laborantin' ||
+    role === 'admin_etablissement' ||
+    role === 'admin_national'
+  ) {
+    const qLabs =
+      role === 'patient'
+        ? query(collection(db, 'labResults'), where('patientImu', '==', identifier), limit(50))
+        : query(collection(db, 'labResults'), limit(50));
+    unsubs.push(
+      onSnapshot(
+        qLabs,
+        (snap) => {
+          const list = snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              episodeId: data.episodeId,
+              patientImu: data.patientImu,
+              examen: data.examen,
+              categorie: data.categorie,
+              statut: data.statut,
+              demandePar: data.demandePar,
+              demandeAt: data.demandeAt,
+              resultat: data.resultat,
+              conclusion: data.conclusion,
+              laborantinNom: data.laborantinNom,
+              resultatAt: data.resultatAt,
+            } as LabExamResult;
+          });
+          callbacks.onLabResults(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'labResults'),
+      ),
+    );
+  } else {
+    callbacks.onLabResults([]);
+  }
 
-  const qOtps = query(collection(db, 'otpConsents'), where('ownerId', '==', uid), limit(50));
-  unsubs.push(
-    onSnapshot(
-      qOtps,
-      (snap) => {
-        const list = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            patientImu: data.patientImu,
-            code: data.code,
-            createdAt: data.createdAtMs,
-            expiresAt: data.expiresAtMs,
-            revoked: data.revoked,
-            used: data.used,
-          } as OtpConsent;
-        });
-        callbacks.onOtps(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'otpConsents'),
-    ),
-  );
-
-  const qAudits = query(collection(db, 'auditLogs'), where('ownerId', '==', uid), limit(50));
-  unsubs.push(
-    onSnapshot(
-      qAudits,
-      (snap) => {
-        const list = snap.docs
-          .map((d) => {
+  // 5. Appointments
+  if (role !== 'laborantin' && role !== 'pharmacien') {
+    const qAppointments =
+      role === 'patient'
+        ? query(collection(db, 'appointments'), where('patientImu', '==', identifier), limit(50))
+        : role === 'admin_etablissement'
+        ? query(collection(db, 'appointments'), where('etablissement', '==', establishment), limit(50))
+        : query(collection(db, 'appointments'), limit(50));
+    unsubs.push(
+      onSnapshot(
+        qAppointments,
+        (snap) => {
+          const list = snap.docs.map((d) => {
             const data = d.data();
             return {
               id: d.id,
               patientImu: data.patientImu,
-              timestamp: data.timestamp,
-              acteurNom: data.acteurNom,
-              acteurRole: data.acteurRole,
               etablissement: data.etablissement,
-              mode: data.mode,
+              service: data.service,
+              medecinNom: data.medecinNom,
+              dateHeure: data.dateHeure,
               motif: data.motif,
-              prevHash: data.prevHash,
-              hash: data.hash,
-            } as AuditEventRecord;
-          })
-          .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-        callbacks.onAudits(list);
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs'),
-    ),
-  );
+              statut: data.statut,
+              creePar: data.creePar,
+            } as AppointmentRecord;
+          });
+          callbacks.onAppointments(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'appointments'),
+      ),
+    );
+  } else {
+    callbacks.onAppointments([]);
+  }
+
+  // 6. OTP Consents
+  if (role === 'patient' || role === 'medecin' || role === 'admin_national') {
+    const qOtps =
+      role === 'patient'
+        ? query(collection(db, 'otpConsents'), where('patientImu', '==', identifier), limit(30))
+        : query(collection(db, 'otpConsents'), limit(50));
+    unsubs.push(
+      onSnapshot(
+        qOtps,
+        (snap) => {
+          const list = snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              patientImu: data.patientImu,
+              code: data.code,
+              createdAt: data.createdAtMs,
+              expiresAt: data.expiresAtMs,
+              revoked: data.revoked,
+              used: data.used,
+            } as OtpConsent;
+          });
+          callbacks.onOtps(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'otpConsents'),
+      ),
+    );
+  } else {
+    callbacks.onOtps([]);
+  }
+
+  // 7. Audit Logs
+  if (
+    role === 'patient' ||
+    role === 'medecin' ||
+    role === 'admin_etablissement' ||
+    role === 'admin_national'
+  ) {
+    const qAudits =
+      role === 'patient'
+        ? query(collection(db, 'auditLogs'), where('patientImu', '==', identifier), limit(50))
+        : role === 'admin_etablissement'
+        ? query(collection(db, 'auditLogs'), where('etablissement', '==', establishment), limit(50))
+        : query(collection(db, 'auditLogs'), limit(50));
+    unsubs.push(
+      onSnapshot(
+        qAudits,
+        (snap) => {
+          const list = snap.docs
+            .map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                patientImu: data.patientImu,
+                timestamp: data.timestamp,
+                acteurNom: data.acteurNom,
+                acteurRole: data.acteurRole,
+                etablissement: data.etablissement,
+                mode: data.mode,
+                motif: data.motif,
+                prevHash: data.prevHash,
+                hash: data.hash,
+              } as AuditEventRecord;
+            })
+            .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+          callbacks.onAudits(list);
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs'),
+      ),
+    );
+  } else {
+    callbacks.onAudits([]);
+  }
 
   return () => {
     for (const u of unsubs) u();
   };
 }
 
-export async function fsCreatePatient(uid: string, patient: PatientRecord): Promise<void> {
-  const pid = patientDocId(uid, patient.imu);
+export async function fsCreatePatient(
+  uid: string,
+  patient: PatientRecord,
+  establishment?: string,
+): Promise<void> {
+  const pid = patientDocId(patient.imu);
   const ref = doc(db, 'patients', pid);
   const payload = buildSanitizedPatientDoc(uid, patient, true);
+  if (establishment) {
+    payload.etablissement = clampString(establishment, 120);
+  }
   try {
     await setDoc(ref, payload);
   } catch (err) {
@@ -471,21 +726,69 @@ export async function fsCreatePatient(uid: string, patient: PatientRecord): Prom
   }
 }
 
-export async function fsUpdatePatient(uid: string, patient: PatientRecord): Promise<void> {
-  const pid = patientDocId(uid, patient.imu);
+export async function fsUpdatePatient(
+  role: ActorRole,
+  patient: PatientRecord,
+  establishment?: string,
+): Promise<void> {
+  const pid = patientDocId(patient.imu);
   const ref = doc(db, 'patients', pid);
-  const payload = buildSanitizedPatientDoc(uid, patient, false);
-  delete payload.ownerId;
-  delete payload.imu;
+  const derniereMaj = clampString(patient.derniereMaj || new Date().toISOString(), 40);
+
+  let patch: Record<string, unknown>;
+  if (role === 'patient') {
+    patch = {
+      telephone: clampString(patient.telephone, 32),
+      adresse: clampString(patient.adresse, 160),
+      contactsUrgence: stripUndefinedDeep((patient.contactsUrgence || []).slice(0, 5)),
+      derniereMaj,
+      updatedAt: serverTimestamp(),
+    };
+  } else if (role === 'accueil' || role === 'admin_etablissement') {
+    patch = {
+      nom: clampString(patient.nom, 80) || 'PATIENT',
+      prenom: clampString(patient.prenom, 80) || 'DMU',
+      dateNaissance: clampString(patient.dateNaissance, 16) || '1990-01-01',
+      sexe: patient.sexe === 'M' ? 'M' : 'F',
+      adresse: clampString(patient.adresse, 160),
+      telephone: clampString(patient.telephone, 32),
+      contactsUrgence: stripUndefinedDeep((patient.contactsUrgence || []).slice(0, 5)),
+      couverture: stripUndefinedDeep(patient.couverture || {type: 'ARCH', numero: '', statut: 'Actif'}),
+      compteActive: Boolean(patient.compteActive),
+      derniereMaj,
+      updatedAt: serverTimestamp(),
+    };
+    if (patient.npi) patch.npi = clampString(patient.npi, 20);
+    if (patient.email) patch.email = normalizeEmailId(patient.email).slice(0, 160);
+    if (establishment) patch.etablissement = clampString(establishment, 120);
+  } else if (role === 'medecin') {
+    patch = {
+      allergies: stripUndefinedDeep((patient.allergies || []).slice(0, 20)),
+      pathologies: stripUndefinedDeep((patient.pathologies || []).slice(0, 20)),
+      vaccinations: stripUndefinedDeep((patient.vaccinations || []).slice(0, 30)),
+      traitementsActifs: stripUndefinedDeep((patient.traitementsActifs || []).slice(0, 30)),
+      antecedentsComplets: (patient.antecedentsComplets || []).slice(0, 40).map((s) => String(s)),
+      hospitalisations: (patient.hospitalisations || []).slice(0, 40).map((s) => String(s)),
+      chirurgies: (patient.chirurgies || []).slice(0, 30).map((s) => String(s)),
+      derniereMaj,
+      updatedAt: serverTimestamp(),
+    };
+  } else {
+    patch = buildSanitizedPatientDoc('admin', patient, false);
+    delete patch.ownerId;
+    delete patch.imu;
+    if (establishment) patch.etablissement = clampString(establishment, 120);
+  }
+
   try {
-    await updateDoc(ref, payload);
+    await updateDoc(ref, patch);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `patients/${pid}`);
   }
 }
 
 export async function fsUpsertStaff(uid: string, staff: StaffAccount): Promise<void> {
-  const sid = staffDocId(uid, staff.identifiant);
+  const sid = staffDocId(staff.identifiant);
   const ref = doc(db, 'staffMembers', sid);
   let snap;
   try {
@@ -506,6 +809,9 @@ export async function fsUpsertStaff(uid: string, staff: StaffAccount): Promise<v
   if (staff.numeroOrdre) {
     baseData.numeroOrdre = clampString(staff.numeroOrdre, 60);
   }
+  if (staff.email) {
+    baseData.email = normalizeEmailId(staff.email).slice(0, 160);
+  }
 
   try {
     if (snap.exists()) {
@@ -521,10 +827,22 @@ export async function fsUpsertStaff(uid: string, staff: StaffAccount): Promise<v
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `staffMembers/${sid}`);
   }
+
+  // Keep Google RBAC authorization in sync whenever a professional email is linked
+  if (staff.email && staff.email.includes('@')) {
+    await fsUpsertAuthorization(uid, {
+      email: staff.email,
+      role: staff.role,
+      identifiant: staff.identifiant,
+      nomComplet: staff.nomComplet,
+      etablissement: staff.etablissement,
+      actif: staff.actif,
+    });
+  }
 }
 
 export async function fsCreateEpisode(uid: string, episode: CareEpisode): Promise<void> {
-  const pid = patientDocId(uid, episode.patientImu);
+  const pid = patientDocId(episode.patientImu);
   const ref = doc(db, 'episodes', episode.id);
   try {
     await setDoc(ref, {
@@ -563,6 +881,92 @@ export async function fsRecordVitals(
   }
 }
 
+export async function fsGrantDoctorAccessAtomic(params: {
+  uid: string;
+  doctorEmail: string;
+  patientImu: string;
+  mode: 'OTP' | 'BRIS_DE_GLACE';
+  motif: string;
+  auditEvent: AuditEventRecord;
+  consumedOtp?: OtpConsent;
+}): Promise<void> {
+  const pid = patientDocId(params.patientImu);
+  const grantId = doctorGrantDocId(params.patientImu, params.uid);
+  const grantRef = doc(db, 'accessGrants', grantId);
+  const auditRef = doc(db, 'auditLogs', params.auditEvent.id);
+
+  let existingGrant;
+  try {
+    existingGrant = await getDoc(grantRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `accessGrants/${grantId}`);
+  }
+
+  const safeHash =
+    params.auditEvent.hash.length === 64
+      ? params.auditEvent.hash
+      : await sha256HexClient(`${params.auditEvent.id}:${params.auditEvent.timestamp}`);
+  const safePrev =
+    params.auditEvent.prevHash.length === 64
+      ? params.auditEvent.prevHash
+      : '0000000000000000000000000000000000000000000000000000000000000000';
+
+  const batch = writeBatch(db);
+  batch.set(auditRef, {
+    ownerId: params.uid,
+    patientId: pid,
+    patientImu: clampString(params.auditEvent.patientImu, 40),
+    timestamp: clampString(params.auditEvent.timestamp, 40),
+    acteurNom: clampString(params.auditEvent.acteurNom, 100),
+    acteurRole: params.auditEvent.acteurRole,
+    etablissement: clampString(params.auditEvent.etablissement, 120),
+    mode: params.auditEvent.mode,
+    motif: clampString(params.auditEvent.motif, 400),
+    prevHash: safePrev,
+    hash: safeHash,
+    createdAt: serverTimestamp(),
+  });
+
+  const expiresAtMs = Date.now() + 2 * 60 * 60 * 1000; // 2 hours
+  if (existingGrant.exists()) {
+    batch.update(grantRef, {
+      mode: params.mode,
+      motif: clampString(params.motif, 300) || 'Accès médical autorisé',
+      auditLogId: params.auditEvent.id,
+      expiresAtMs,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(grantRef, {
+      ownerId: params.uid,
+      patientId: pid,
+      patientImu: clampString(params.patientImu, 40),
+      doctorUid: params.uid,
+      doctorEmail: normalizeEmailId(params.doctorEmail).slice(0, 160),
+      mode: params.mode,
+      motif: clampString(params.motif, 300) || 'Accès médical autorisé',
+      auditLogId: params.auditEvent.id,
+      expiresAtMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  if (params.consumedOtp) {
+    const oid = otpDocId(params.consumedOtp.patientImu, params.consumedOtp.createdAt);
+    batch.update(doc(db, 'otpConsents', oid), {
+      used: true,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `accessGrants/${grantId}`);
+  }
+}
+
 export async function fsCloseConsultation(
   uid: string,
   episodeId: string,
@@ -579,8 +983,7 @@ export async function fsCloseConsultation(
     handleFirestoreError(err, OperationType.UPDATE, `episodes/${episodeId}`);
   }
 
-  // Also create pending lab orders in Firestore
-  const pid = patientDocId(uid, consultation.patientImu);
+  const pid = patientDocId(consultation.patientImu);
   for (const exam of consultation.examensDemandes || []) {
     const labId = `LAB-${episodeId.replace(/[^a-zA-Z0-9_\-]/g, '')}-${exam
       .replace(/[^a-zA-Z0-9]/g, '')
@@ -652,7 +1055,7 @@ export async function fsSaveLabResult(uid: string, lab: LabExamResult): Promise<
         updatedAt: serverTimestamp(),
       });
     } else {
-      const pid = patientDocId(uid, lab.patientImu);
+      const pid = patientDocId(lab.patientImu);
       const payload: Record<string, unknown> = {
         ownerId: uid,
         patientId: pid,
@@ -678,7 +1081,7 @@ export async function fsSaveLabResult(uid: string, lab: LabExamResult): Promise<
 }
 
 export async function fsCreateAppointment(uid: string, rdv: AppointmentRecord): Promise<void> {
-  const pid = patientDocId(uid, rdv.patientImu);
+  const pid = patientDocId(rdv.patientImu);
   const ref = doc(db, 'appointments', rdv.id);
   try {
     await setDoc(ref, {
@@ -701,7 +1104,7 @@ export async function fsCreateAppointment(uid: string, rdv: AppointmentRecord): 
 }
 
 export async function fsCreateOtp(uid: string, otp: OtpConsent): Promise<void> {
-  const pid = patientDocId(uid, otp.patientImu);
+  const pid = patientDocId(otp.patientImu);
   const oid = otpDocId(otp.patientImu, otp.createdAt);
   try {
     await setDoc(doc(db, 'otpConsents', oid), {
@@ -733,20 +1136,8 @@ export async function fsRevokeOtp(otp: OtpConsent): Promise<void> {
   }
 }
 
-export async function fsConsumeOtp(otp: OtpConsent): Promise<void> {
-  const oid = otpDocId(otp.patientImu, otp.createdAt);
-  try {
-    await updateDoc(doc(db, 'otpConsents', oid), {
-      used: true,
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `otpConsents/${oid}`);
-  }
-}
-
 export async function fsAppendAuditLog(uid: string, audit: AuditEventRecord): Promise<void> {
-  const pid = patientDocId(uid, audit.patientImu);
+  const pid = patientDocId(audit.patientImu);
   const safeHash =
     audit.hash.length === 64
       ? audit.hash
@@ -777,15 +1168,17 @@ export async function fsAppendAuditLog(uid: string, audit: AuditEventRecord): Pr
 
 export async function fsFlushOfflineQueue(
   uid: string,
+  role: ActorRole,
+  establishment: string,
   items: OfflineSyncItem[],
   episodesList?: CareEpisode[],
 ): Promise<string[]> {
   const syncedIds: string[] = [];
   for (const item of items) {
     if (item.type === 'PATIENT_CREATE') {
-      await fsCreatePatient(uid, item.payload as PatientRecord);
+      await fsCreatePatient(uid, item.payload as PatientRecord, establishment);
     } else if (item.type === 'PATIENT_UPDATE') {
-      await fsUpdatePatient(uid, item.payload as PatientRecord);
+      await fsUpdatePatient(role, item.payload as PatientRecord, establishment);
     } else if (item.type === 'STAFF_UPSERT') {
       await fsUpsertStaff(uid, item.payload as StaffAccount);
     } else if (item.type === 'TRIAGE_EPISODE') {

@@ -1,4 +1,4 @@
-import express from 'express';
+import express, {type NextFunction, type Request, type Response} from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +9,29 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, 'data');
 const STORE_FILE = path.join(DATA_DIR, 'dmu-store.json');
 
+type ActorRole =
+  | 'patient'
+  | 'accueil'
+  | 'infirmier'
+  | 'medecin'
+  | 'laborantin'
+  | 'pharmacien'
+  | 'admin_etablissement'
+  | 'admin_national';
+
+interface ServerSession {
+  sid: string;
+  identifiant: string;
+  role: ActorRole;
+  displayName: string;
+  etablissement: string;
+  exp: number;
+}
+
+interface AuthenticatedRequest extends Request {
+  authSession?: ServerSession;
+}
+
 interface StoreState {
   patients: any[];
   staff: any[];
@@ -17,6 +40,139 @@ interface StoreState {
   appointments: any[];
   auditLogs: any[];
   otps: any[];
+}
+
+// Session signing key (env var or in-memory CSPRNG fallback)
+const SESSION_SECRET =
+  process.env.DMU_SESSION_SECRET && process.env.DMU_SESSION_SECRET.trim().length >= 16
+    ? process.env.DMU_SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const activeSessions = new Map<string, ServerSession>();
+
+// Simple in-memory rate limiter for auth & OTP endpoints
+const rateLimitBuckets = new Map<string, {count: number; resetAt: number}>();
+function checkRateLimit(key: string, maxAttempts = 12, windowMs = 5 * 60 * 1000): boolean {
+  const now = Date.now();
+  const bucket = rateLimitBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    rateLimitBuckets.set(key, {count: 1, resetAt: now + windowMs});
+    return true;
+  }
+  if (bucket.count >= maxAttempts) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
+// Password hashing via Node native scrypt + constant-time verification
+function hashPassword(plain: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(plain: string, storedHash?: string): boolean {
+  if (!storedHash || typeof storedHash !== 'string' || !storedHash.startsWith('scrypt$')) {
+    return false;
+  }
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [, salt, hashHex] = parts;
+  if (!salt || !hashHex) return false;
+  try {
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = crypto.scryptSync(plain, salt, 64);
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function verifyEnvPasscode(plain: string, envPasscode: string): boolean {
+  const a = crypto.createHash('sha256').update(plain).digest();
+  const b = crypto.createHash('sha256').update(envPasscode).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function getEnvAdminPasscode(): string {
+  const raw = process.env.DMU_ADMIN_PASSCODE;
+  return typeof raw === 'string' && raw.trim().length >= 6 ? raw.trim() : '';
+}
+
+function signSessionToken(session: ServerSession): string {
+  const payloadB64 = Buffer.from(JSON.stringify(session), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifySessionToken(token: string): ServerSession | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as ServerSession;
+    if (!decoded.sid || !decoded.role || !decoded.identifiant) return null;
+    if (typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) {
+      activeSessions.delete(decoded.sid);
+      return null;
+    }
+    const active = activeSessions.get(decoded.sid);
+    if (!active || active.exp <= Date.now()) {
+      activeSessions.delete(decoded.sid);
+      return null;
+    }
+    return active;
+  } catch {
+    return null;
+  }
+}
+
+function createServerSession(params: {
+  identifiant: string;
+  role: ActorRole;
+  displayName: string;
+  etablissement: string;
+}): {token: string; session: ServerSession} {
+  const sid = crypto.randomBytes(24).toString('hex');
+  const session: ServerSession = {
+    sid,
+    identifiant: params.identifiant,
+    role: params.role,
+    displayName: params.displayName,
+    etablissement: params.etablissement,
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  activeSessions.set(sid, session);
+  return {token: signSessionToken(session), session};
+}
+
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({error: 'Authentification requise.'});
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const session = verifySessionToken(token);
+  if (!session) {
+    res.status(401).json({error: 'Session expirée ou invalide. Veuillez vous reconnecter.'});
+    return;
+  }
+  req.authSession = session;
+  next();
 }
 
 function sha256Hex(input: string): string {
@@ -36,6 +192,159 @@ function computeAuditHash(event: any, prevHash: string): string {
     prevHash,
   });
   return sha256Hex(canonical);
+}
+
+function stripPasswordHash<T extends Record<string, any>>(record: T): Omit<T, 'motDePasseHash'> {
+  const copy = {...record};
+  delete copy.motDePasseHash;
+  return copy;
+}
+
+function filterStoreForSession(store: StoreState, session: ServerSession) {
+  const cleanPatients = store.patients.map(stripPasswordHash);
+  const cleanStaff = store.staff.map(stripPasswordHash);
+
+  if (session.role === 'patient') {
+    const imu = session.identifiant;
+    return {
+      patients: cleanPatients.filter((p) => p.imu === imu),
+      staff: [],
+      episodes: store.episodes.filter((e) => e.patientImu === imu),
+      labResults: store.labResults.filter((l) => l.patientImu === imu),
+      appointments: store.appointments.filter((a) => a.patientImu === imu),
+      auditLogs: store.auditLogs.filter((a) => a.patientImu === imu),
+      otps: store.otps.filter((o) => o.patientImu === imu),
+    };
+  }
+
+  if (session.role === 'accueil') {
+    // Reception sees administrative/vital identity only — NO clinical diagnostics or full history
+    return {
+      patients: cleanPatients.map((p) => ({
+        ...p,
+        antecedentsComplets: [],
+        hospitalisations: [],
+        chirurgies: [],
+      })),
+      staff: [],
+      episodes: store.episodes.map((e) => {
+        const ep = {...e};
+        delete ep.consultation;
+        return ep;
+      }),
+      labResults: [],
+      appointments: store.appointments,
+      auditLogs: [],
+      otps: [],
+    };
+  }
+
+  if (session.role === 'infirmier') {
+    return {
+      patients: cleanPatients.map((p) => ({
+        ...p,
+        antecedentsComplets: [],
+      })),
+      staff: [],
+      episodes: store.episodes.map((e) => {
+        const ep = {...e};
+        delete ep.consultation;
+        return ep;
+      }),
+      labResults: [],
+      appointments: store.appointments,
+      auditLogs: [],
+      otps: [],
+    };
+  }
+
+  if (session.role === 'laborantin') {
+    return {
+      patients: cleanPatients.map((p) => ({
+        ...p,
+        antecedentsComplets: [],
+        hospitalisations: [],
+        chirurgies: [],
+        traitementsActifs: [],
+      })),
+      staff: [],
+      episodes: [],
+      labResults: store.labResults,
+      appointments: [],
+      auditLogs: [],
+      otps: [],
+    };
+  }
+
+  if (session.role === 'pharmacien') {
+    // Pharmacist sees ONLY prescriptions and patient allergies — NEVER clinical diagnoses or observations
+    return {
+      patients: cleanPatients.map((p) => ({
+        ...p,
+        antecedentsComplets: [],
+        hospitalisations: [],
+        chirurgies: [],
+      })),
+      staff: [],
+      episodes: store.episodes
+        .filter((e) => e.consultation && Array.isArray(e.consultation.ordonnance) && e.consultation.ordonnance.length > 0)
+        .map((e) => ({
+          ...e,
+          vitals: undefined,
+          consultation: {
+            ...e.consultation,
+            diagnostic: 'Confidentiel — réservé au médecin',
+            codeCim10: '',
+            observations: '',
+          },
+        })),
+      labResults: [],
+      appointments: [],
+      auditLogs: [],
+      otps: [],
+    };
+  }
+
+  if (session.role === 'medecin') {
+    return {
+      patients: cleanPatients,
+      staff: [],
+      episodes: store.episodes,
+      labResults: store.labResults,
+      appointments: store.appointments,
+      auditLogs: store.auditLogs,
+      otps: [], // Doctors NEVER receive raw OTP codes
+    };
+  }
+
+  if (session.role === 'admin_etablissement') {
+    const est = session.etablissement;
+    return {
+      patients: cleanPatients.map((p) => ({
+        ...p,
+        antecedentsComplets: [],
+        hospitalisations: [],
+        chirurgies: [],
+      })),
+      staff: cleanStaff.filter((s) => s.etablissement === est),
+      episodes: store.episodes.filter((e) => e.etablissement === est),
+      labResults: store.labResults,
+      appointments: store.appointments.filter((a) => a.etablissement === est),
+      auditLogs: store.auditLogs.filter((a) => a.etablissement === est),
+      otps: [],
+    };
+  }
+
+  // admin_national
+  return {
+    patients: cleanPatients,
+    staff: cleanStaff,
+    episodes: store.episodes,
+    labResults: store.labResults,
+    appointments: store.appointments,
+    auditLogs: store.auditLogs,
+    otps: [],
+  };
 }
 
 function createInitialData(): StoreState {
@@ -87,7 +396,7 @@ function createInitialData(): StoreState {
         '03/07/2023 – 06/07/2023 · CHIC d’Abomey-Calavi · Anémie aiguë (transfusion 2 CGR)',
       ],
       chirurgies: ['2018 : Cholécystectomie laparoscopique sans complication'],
-      compteActive: true,
+      compteActive: false,
       derniereMaj: new Date(now - 3600 * 1000 * 6).toISOString(),
     },
     {
@@ -129,7 +438,7 @@ function createInitialData(): StoreState {
         '12/08/2025 – 13/08/2025 · Hôpital de Zone de Ouidah · Hypoglycémie sévère',
       ],
       chirurgies: ['Aucune intervention chirurgicale déclarée'],
-      compteActive: true,
+      compteActive: false,
       derniereMaj: new Date(now - 3600 * 1000 * 24).toISOString(),
     },
     {
@@ -180,7 +489,7 @@ function createInitialData(): StoreState {
       role: 'accueil',
       etablissement: 'CHIC d’Abomey-Calavi',
       service: 'Accueil & Tri Urgences',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
     {
@@ -191,7 +500,7 @@ function createInitialData(): StoreState {
       etablissement: 'CHIC d’Abomey-Calavi',
       service: 'Urgences — Constantes',
       numeroOrdre: 'ONIB-229-1402',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
     {
@@ -202,7 +511,7 @@ function createInitialData(): StoreState {
       etablissement: 'CHIC d’Abomey-Calavi',
       service: 'Médecine d’Urgence',
       numeroOrdre: 'ONMB-229-0841',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
     {
@@ -212,7 +521,7 @@ function createInitialData(): StoreState {
       role: 'laborantin',
       etablissement: 'CHIC d’Abomey-Calavi',
       service: 'Laboratoire Central & Biologie',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
     {
@@ -223,7 +532,7 @@ function createInitialData(): StoreState {
       etablissement: 'CHIC d’Abomey-Calavi',
       service: 'Pharmacie Hospitalière',
       numeroOrdre: 'ONPB-229-0317',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
     {
@@ -233,7 +542,7 @@ function createInitialData(): StoreState {
       role: 'admin_etablissement',
       etablissement: 'CHIC d’Abomey-Calavi',
       service: 'Administration Établissement',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
     {
@@ -243,7 +552,7 @@ function createInitialData(): StoreState {
       role: 'admin_national',
       etablissement: 'Ministère de la Santé (PDSN)',
       service: 'Supervision Nationale',
-      compteActive: true,
+      compteActive: false,
       actif: true,
     },
   ];
@@ -286,7 +595,8 @@ function createInitialData(): StoreState {
         modeAcces: 'OTP',
         diagnostic: 'Suivi drépanocytose SS stable sous hydroxyurée',
         codeCim10: 'D57.0',
-        observations: 'État général conservé, bonne observance du traitement de fond, hydratation renforcée conseillée.',
+        observations:
+          'État général conservé, bonne observance du traitement de fond, hydratation renforcée conseillée.',
         ordonnance: [
           {medicament: 'Hydroxyurée 500 mg', posologie: '1 gélule/jour', duree: '90 jours'},
           {medicament: 'Acide folique 5 mg', posologie: '1 comprimé/jour', duree: '90 jours'},
@@ -457,12 +767,18 @@ function loadStore(): StoreState {
       vaccinations: [],
       hospitalisations: [],
       chirurgies: [],
-      compteActive: true,
       ...p,
+      // Ensure accounts without a real scrypt hash require activation
+      compteActive: Boolean(p.compteActive && p.motDePasseHash),
+    }));
+    const rawStaff = Array.isArray(parsed.staff) ? parsed.staff : defaults.staff;
+    const hydratedStaff = rawStaff.map((s: any) => ({
+      ...s,
+      compteActive: Boolean(s.compteActive && s.motDePasseHash),
     }));
     return {
       patients: hydratedPatients,
-      staff: parsed.staff || defaults.staff,
+      staff: hydratedStaff,
       episodes: parsed.episodes || defaults.episodes,
       labResults: parsed.labResults || defaults.labResults,
       appointments: parsed.appointments || defaults.appointments,
@@ -483,6 +799,17 @@ function saveStore(state: StoreState): void {
   fs.writeFileSync(STORE_FILE, JSON.stringify(state, null, 2), 'utf-8');
 }
 
+const ROLE_DISPLAY_PUBLIC: Record<string, string> = {
+  patient: 'Patient',
+  accueil: 'Agent d’accueil',
+  infirmier: 'Infirmier(ère)',
+  medecin: 'Médecin',
+  laborantin: 'Laborantin(e)',
+  pharmacien: 'Pharmacien(ne)',
+  admin_etablissement: 'Admin. Établissement',
+  admin_national: 'Admin. National',
+};
+
 async function startServer() {
   const app = express();
   app.use(express.json({limit: '2mb'}));
@@ -493,13 +820,99 @@ async function startServer() {
     res.json({status: 'ok', service: 'DMU Portable Bénin'});
   });
 
-  app.get('/api/state', (_req, res) => {
+  // Public bootstrap metadata (strictly ZERO PII — no patient names, DOBs, or clinical info)
+  app.get('/api/auth/bootstrap-status', (_req, res) => {
     store = loadStore();
-    res.json(store);
+    const envAdminConfigured = getEnvAdminPasscode().length > 0;
+    const natAdmin = store.staff.find((s) => s.identifiant === 'ADM-NAT-01');
+    const adminClaimed = Boolean(natAdmin?.motDePasseHash);
+
+    const directory = [
+      ...store.patients.slice(0, 3).map((p, idx) => ({
+        kind: 'patient' as const,
+        identifiant: p.imu,
+        roleLabel: `Patient pré-enregistré #${idx + 1}`,
+        compteActive: Boolean(p.compteActive && p.motDePasseHash),
+      })),
+      ...store.staff.filter((s) => s.actif).map((s) => ({
+        kind: 'staff' as const,
+        identifiant: s.identifiant,
+        roleLabel: ROLE_DISPLAY_PUBLIC[s.role] || s.role,
+        etablissement: s.etablissement,
+        compteActive: Boolean(
+          (s.compteActive && s.motDePasseHash) ||
+            (s.identifiant === 'ADM-NAT-01' && envAdminConfigured),
+        ),
+      })),
+    ];
+
+    res.json({
+      envAdminConfigured,
+      adminClaimed,
+      needsFirstRunAdminSetup: !envAdminConfigured && !adminClaimed,
+      directory,
+    });
   });
 
-  // Pre-registered user verification & account activation (NO self-registration)
+  // One-time atomic first-run setup for National Admin when DMU_ADMIN_PASSCODE env var is unset
+  app.post('/api/auth/admin-claim', (req, res) => {
+    const ip = req.ip || 'local';
+    if (!checkRateLimit(`claim:${ip}`, 8, 5 * 60 * 1000)) {
+      res.status(429).json({error: 'Trop de tentatives. Réessayez dans quelques minutes.'});
+      return;
+    }
+    if (getEnvAdminPasscode().length > 0) {
+      res.status(403).json({
+        error: 'Le mot de passe Administrateur National est déjà défini par la configuration serveur.',
+      });
+      return;
+    }
+    const {motDePasse} = req.body || {};
+    if (typeof motDePasse !== 'string' || motDePasse.length < 8) {
+      res.status(400).json({error: 'Le mot de passe administrateur doit contenir au moins 8 caractères.'});
+      return;
+    }
+    store = loadStore();
+    const natAdmin = store.staff.find((s) => s.identifiant === 'ADM-NAT-01');
+    if (!natAdmin) {
+      res.status(500).json({error: 'Compte administrateur national introuvable.'});
+      return;
+    }
+    if (natAdmin.motDePasseHash) {
+      res.status(409).json({
+        error: 'L’accès Administrateur National a déjà été configuré. Utilisez la connexion habituelle.',
+      });
+      return;
+    }
+    natAdmin.motDePasseHash = hashPassword(motDePasse);
+    natAdmin.compteActive = true;
+    saveStore(store);
+
+    const {token, session} = createServerSession({
+      identifiant: natAdmin.identifiant,
+      role: 'admin_national',
+      displayName: natAdmin.nomComplet,
+      etablissement: natAdmin.etablissement,
+    });
+    res.json({
+      claimed: true,
+      token,
+      session: {
+        role: session.role,
+        displayName: session.displayName,
+        identifier: session.identifiant,
+        establishment: session.etablissement,
+      },
+    });
+  });
+
+  // Pre-registered lookup (NO PII leaked — only existence, kind, and activation status)
   app.post('/api/auth/check-preregistered', (req, res) => {
+    const ip = req.ip || 'local';
+    if (!checkRateLimit(`check:${ip}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({error: 'Trop de requêtes. Patientez quelques minutes.'});
+      return;
+    }
     const {identifiant} = req.body || {};
     const q = String(identifiant || '').trim().toUpperCase();
     store = loadStore();
@@ -509,111 +922,424 @@ async function startServer() {
         found: true,
         kind: 'patient',
         identifiant: pat.imu,
-        nomComplet: `${pat.prenom} ${pat.nom}`,
-        compteActive: Boolean(pat.compteActive),
-        dateNaissance: pat.dateNaissance,
+        compteActive: Boolean(pat.compteActive && pat.motDePasseHash),
       });
       return;
     }
     const stf = store.staff.find((s) => s.identifiant.toUpperCase() === q && s.actif);
     if (stf) {
+      const envActive = stf.identifiant === 'ADM-NAT-01' && getEnvAdminPasscode().length > 0;
       res.json({
         found: true,
         kind: 'staff',
         identifiant: stf.identifiant,
-        nomComplet: stf.nomComplet,
         role: stf.role,
-        etablissement: stf.etablissement,
-        compteActive: Boolean(stf.compteActive),
+        compteActive: Boolean((stf.compteActive && stf.motDePasseHash) || envActive),
       });
       return;
     }
     res.status(404).json({
       found: false,
-      error: 'Identifiant introuvable. Votre dossier doit être pré-enregistré par un établissement de santé ou l’administration.',
+      error:
+        'Identifiant introuvable. Votre dossier doit être pré-enregistré par un établissement de santé ou l’administration.',
     });
   });
 
+  // First-time account activation for pre-registered users (hashes password with scrypt and locks activation)
   app.post('/api/auth/activate', (req, res) => {
-    const {identifiant, dateNaissance, motDePasse} = req.body || {};
+    const ip = req.ip || 'local';
+    const {identifiant, dateNaissance, etablissement, motDePasse} = req.body || {};
     const q = String(identifiant || '').trim().toUpperCase();
-    if (!motDePasse || String(motDePasse).length < 6) {
-      res.status(400).json({error: 'Le mot de passe doit contenir au moins 6 caractères.'});
+    if (!checkRateLimit(`activate:${ip}:${q}`, 10, 5 * 60 * 1000)) {
+      res.status(429).json({error: 'Trop de tentatives d’activation. Réessayez plus tard.'});
+      return;
+    }
+    if (typeof motDePasse !== 'string' || motDePasse.length < 8) {
+      res.status(400).json({error: 'Le mot de passe doit contenir au moins 8 caractères.'});
       return;
     }
     store = loadStore();
+
     const pat = store.patients.find((p) => p.imu.toUpperCase() === q);
     if (pat) {
-      if (pat.dateNaissance !== String(dateNaissance || '').trim()) {
-        res.status(403).json({error: 'La date de naissance ne correspond pas au dossier pré-enregistré.'});
+      if (pat.compteActive && pat.motDePasseHash) {
+        res.status(409).json({
+          error: 'Ce compte patient est déjà activé. Connectez-vous avec votre mot de passe.',
+        });
         return;
       }
+      if (pat.dateNaissance !== String(dateNaissance || '').trim()) {
+        res.status(403).json({
+          error: 'La date de naissance ne correspond pas au dossier pré-enregistré.',
+        });
+        return;
+      }
+      pat.motDePasseHash = hashPassword(motDePasse);
       pat.compteActive = true;
       saveStore(store);
-      res.json({activated: true, role: 'patient', nomComplet: `${pat.prenom} ${pat.nom}`, identifiant: pat.imu});
+      res.json({activated: true, identifiant: pat.imu, role: 'patient'});
       return;
     }
+
     const stf = store.staff.find((s) => s.identifiant.toUpperCase() === q && s.actif);
     if (stf) {
+      if (stf.identifiant === 'ADM-NAT-01' && getEnvAdminPasscode().length > 0) {
+        res.status(403).json({
+          error: 'L’accès Administrateur National est géré par le secret serveur configuré.',
+        });
+        return;
+      }
+      if (stf.compteActive && stf.motDePasseHash) {
+        res.status(409).json({
+          error: 'Ce compte professionnel est déjà activé. Connectez-vous avec votre mot de passe.',
+        });
+        return;
+      }
+      if (
+        stf.role !== 'admin_national' &&
+        typeof etablissement === 'string' &&
+        etablissement.trim().length > 0 &&
+        stf.etablissement !== etablissement.trim()
+      ) {
+        res.status(403).json({
+          error: 'L’établissement sélectionné ne correspond pas à votre affectation enregistrée.',
+        });
+        return;
+      }
+      stf.motDePasseHash = hashPassword(motDePasse);
       stf.compteActive = true;
       saveStore(store);
-      res.json({
-        activated: true,
-        role: stf.role,
-        nomComplet: stf.nomComplet,
-        identifiant: stf.identifiant,
-        etablissement: stf.etablissement,
-      });
+      res.json({activated: true, identifiant: stf.identifiant, role: stf.role});
       return;
     }
+
     res.status(404).json({error: 'Compte non pré-enregistré.'});
   });
 
-  app.post('/api/sync', (req, res) => {
+  // Server-side scrypt password login -> issues HMAC-signed Bearer token
+  app.post('/api/auth/login', (req, res) => {
+    const ip = req.ip || 'local';
+    const {identifiant, motDePasse, etablissement} = req.body || {};
+    const q = String(identifiant || '').trim().toUpperCase();
+    if (!checkRateLimit(`login:${ip}:${q}`, 12, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Trop de tentatives de connexion. Patientez 5 minutes avant de réessayer.',
+      });
+      return;
+    }
+    if (!q || typeof motDePasse !== 'string' || motDePasse.length === 0) {
+      res.status(400).json({error: 'Identifiant et mot de passe requis.'});
+      return;
+    }
+
+    store = loadStore();
+
+    // Check patient accounts
+    const pat = store.patients.find((p) => p.imu.toUpperCase() === q);
+    if (pat) {
+      if (!pat.compteActive || !pat.motDePasseHash) {
+        res.status(403).json({
+          code: 'NOT_ACTIVATED',
+          error:
+            'Votre dossier est pré-enregistré mais pas encore activé. Utilisez l’onglet « Activer mon compte ».',
+        });
+        return;
+      }
+      if (!verifyPassword(motDePasse, pat.motDePasseHash)) {
+        res.status(401).json({error: 'Identifiant ou mot de passe incorrect.'});
+        return;
+      }
+      const {token, session} = createServerSession({
+        identifiant: pat.imu,
+        role: 'patient',
+        displayName: `${pat.prenom} ${pat.nom}`,
+        etablissement:
+          typeof etablissement === 'string' && etablissement.trim()
+            ? etablissement.trim()
+            : 'CHIC d’Abomey-Calavi',
+      });
+      res.json({
+        token,
+        session: {
+          role: session.role,
+          displayName: session.displayName,
+          identifier: session.identifiant,
+          establishment: session.etablissement,
+        },
+      });
+      return;
+    }
+
+    // Check staff accounts
+    const stf = store.staff.find((s) => s.identifiant.toUpperCase() === q);
+    if (stf) {
+      if (!stf.actif) {
+        res.status(403).json({
+          error: 'Ce compte professionnel a été suspendu par l’administration.',
+        });
+        return;
+      }
+      const envAdminPass = getEnvAdminPasscode();
+      const isEnvAdmin = stf.identifiant === 'ADM-NAT-01' && envAdminPass.length > 0;
+
+      if (isEnvAdmin) {
+        // Configured process.env passcode always overrides any claimed fallback hash
+        if (!verifyEnvPasscode(motDePasse, envAdminPass)) {
+          res.status(401).json({error: 'Identifiant ou mot de passe incorrect.'});
+          return;
+        }
+      } else {
+        if (!stf.compteActive || !stf.motDePasseHash) {
+          res.status(403).json({
+            code: 'NOT_ACTIVATED',
+            error:
+              'Votre compte professionnel est pré-enregistré mais pas encore activé. Utilisez l’onglet « Activer mon compte ».',
+          });
+          return;
+        }
+        if (!verifyPassword(motDePasse, stf.motDePasseHash)) {
+          res.status(401).json({error: 'Identifiant ou mot de passe incorrect.'});
+          return;
+        }
+      }
+
+      const {token, session} = createServerSession({
+        identifiant: stf.identifiant,
+        role: stf.role as ActorRole,
+        displayName: stf.nomComplet,
+        etablissement: stf.etablissement,
+      });
+      res.json({
+        token,
+        session: {
+          role: session.role,
+          displayName: session.displayName,
+          identifier: session.identifiant,
+          establishment: session.etablissement,
+        },
+      });
+      return;
+    }
+
+    res.status(401).json({error: 'Identifiant ou mot de passe incorrect.'});
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    const s = req.authSession!;
+    res.json({
+      session: {
+        role: s.role,
+        displayName: s.displayName,
+        identifier: s.identifiant,
+        establishment: s.etablissement,
+      },
+    });
+  });
+
+  app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (req.authSession?.sid) {
+      activeSessions.delete(req.authSession.sid);
+    }
+    res.json({ok: true});
+  });
+
+  // Protected role-filtered state endpoint
+  app.get('/api/state', requireAuth, (req: AuthenticatedRequest, res) => {
+    store = loadStore();
+    res.json(filterStoreForSession(store, req.authSession!));
+  });
+
+  // Protected RBAC-enforced sync endpoint
+  app.post('/api/sync', requireAuth, (req: AuthenticatedRequest, res) => {
+    const session = req.authSession!;
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
     store = loadStore();
     const syncedIds: string[] = [];
+    const rejected: Array<{id: string; reason: string}> = [];
 
     for (const item of items) {
       if (!item || !item.id || !item.type) continue;
 
-      if ((item.type === 'PATIENT_UPDATE' || item.type === 'PATIENT_CREATE') && item.payload?.imu) {
+      if (item.type === 'PATIENT_CREATE' && item.payload?.imu) {
+        if (!['accueil', 'admin_etablissement', 'admin_national'].includes(session.role)) {
+          rejected.push({id: item.id, reason: 'Rôle non autorisé à enregistrer un patient.'});
+          continue;
+        }
         const idx = store.patients.findIndex((p) => p.imu === item.payload.imu);
+        const sanitized = stripPasswordHash(item.payload);
         if (idx >= 0) {
-          store.patients[idx] = {...store.patients[idx], ...item.payload};
-        } else {
-          store.patients.unshift(item.payload);
+          rejected.push({id: item.id, reason: 'Un patient avec cet IMU existe déjà.'});
+          continue;
         }
-      } else if (item.type === 'STAFF_UPSERT' && item.payload?.identifiant) {
-        const idx = store.staff.findIndex((s) => s.identifiant === item.payload.identifiant);
+        store.patients.unshift({...sanitized, compteActive: false});
+        syncedIds.push(item.id);
+        continue;
+      }
+
+      if (item.type === 'PATIENT_UPDATE' && item.payload?.imu) {
+        const idx = store.patients.findIndex((p) => p.imu === item.payload.imu);
+        if (idx < 0) {
+          rejected.push({id: item.id, reason: 'Patient introuvable.'});
+          continue;
+        }
+        const existing = store.patients[idx];
+        const incoming = stripPasswordHash(item.payload);
+
+        if (session.role === 'patient') {
+          if (existing.imu !== session.identifiant) {
+            rejected.push({id: item.id, reason: 'Accès interdit au dossier d’un autre patient.'});
+            continue;
+          }
+          // Patient can ONLY update contact/address fields — never medical history
+          store.patients[idx] = {
+            ...existing,
+            telephone: incoming.telephone ?? existing.telephone,
+            adresse: incoming.adresse ?? existing.adresse,
+            contactsUrgence: Array.isArray(incoming.contactsUrgence)
+              ? incoming.contactsUrgence.slice(0, 5)
+              : existing.contactsUrgence,
+            derniereMaj: new Date().toISOString(),
+          };
+          syncedIds.push(item.id);
+          continue;
+        }
+
+        if (session.role === 'accueil') {
+          store.patients[idx] = {
+            ...existing,
+            npi: incoming.npi ?? existing.npi,
+            adresse: incoming.adresse ?? existing.adresse,
+            telephone: incoming.telephone ?? existing.telephone,
+            contactsUrgence: Array.isArray(incoming.contactsUrgence)
+              ? incoming.contactsUrgence.slice(0, 5)
+              : existing.contactsUrgence,
+            couverture: incoming.couverture ?? existing.couverture,
+            derniereMaj: new Date().toISOString(),
+          };
+          syncedIds.push(item.id);
+          continue;
+        }
+
+        if (['medecin', 'admin_etablissement', 'admin_national'].includes(session.role)) {
+          store.patients[idx] = {
+            ...existing,
+            ...incoming,
+            imu: existing.imu,
+            motDePasseHash: existing.motDePasseHash,
+            compteActive: existing.compteActive,
+            derniereMaj: new Date().toISOString(),
+          };
+          syncedIds.push(item.id);
+          continue;
+        }
+
+        rejected.push({id: item.id, reason: 'Rôle non autorisé à modifier ce dossier patient.'});
+        continue;
+      }
+
+      if (item.type === 'STAFF_UPSERT' && item.payload?.identifiant) {
+        if (!['admin_etablissement', 'admin_national'].includes(session.role)) {
+          rejected.push({id: item.id, reason: 'Administration requise pour gérer le personnel.'});
+          continue;
+        }
+        const incoming = stripPasswordHash(item.payload);
+        if (
+          session.role === 'admin_etablissement' &&
+          (incoming.etablissement !== session.etablissement || incoming.role === 'admin_national')
+        ) {
+          rejected.push({
+            id: item.id,
+            reason: 'Un administrateur d’établissement ne gère que son propre établissement.',
+          });
+          continue;
+        }
+        const idx = store.staff.findIndex((s) => s.identifiant === incoming.identifiant);
         if (idx >= 0) {
-          store.staff[idx] = {...store.staff[idx], ...item.payload};
+          const prev = store.staff[idx];
+          if (session.role === 'admin_etablissement' && prev.etablissement !== session.etablissement) {
+            rejected.push({id: item.id, reason: 'Personnel hors de votre établissement.'});
+            continue;
+          }
+          store.staff[idx] = {
+            ...prev,
+            ...incoming,
+            identifiant: prev.identifiant,
+            motDePasseHash: prev.motDePasseHash,
+            compteActive: Boolean(prev.motDePasseHash && prev.compteActive),
+          };
         } else {
-          store.staff.unshift(item.payload);
+          store.staff.unshift({
+            ...incoming,
+            compteActive: false, // New staff must activate their own password
+          });
         }
-      } else if (item.type === 'TRIAGE_EPISODE' && item.payload?.id) {
+        syncedIds.push(item.id);
+        continue;
+      }
+
+      if (item.type === 'TRIAGE_EPISODE' && item.payload?.id) {
+        if (!['accueil', 'infirmier', 'medecin', 'admin_etablissement', 'admin_national'].includes(session.role)) {
+          rejected.push({id: item.id, reason: 'Rôle non autorisé à créer un épisode de soins.'});
+          continue;
+        }
         const idx = store.episodes.findIndex((e) => e.id === item.payload.id);
-        if (idx >= 0) {
-          store.episodes[idx] = {...store.episodes[idx], ...item.payload};
-        } else {
-          store.episodes.unshift(item.payload);
+        if (idx < 0) {
+          store.episodes.unshift({
+            ...item.payload,
+            consultation: undefined, // Never allow injecting a consultation during triage creation
+          });
         }
-      } else if (item.type === 'VITALS' && item.payload?.episodeId) {
+        syncedIds.push(item.id);
+        continue;
+      }
+
+      if (item.type === 'VITALS' && item.payload?.episodeId) {
+        if (!['infirmier', 'medecin'].includes(session.role)) {
+          rejected.push({id: item.id, reason: 'Seul un infirmier ou médecin peut saisir les constantes.'});
+          continue;
+        }
         const idx = store.episodes.findIndex((e) => e.id === item.payload.episodeId);
-        if (idx >= 0) {
+        if (idx >= 0 && store.episodes[idx].statut !== 'CLOTURE') {
           store.episodes[idx].vitals = item.payload;
-          if (store.episodes[idx].statut === 'ATTENTE_CONSTANTES' || store.episodes[idx].statut === 'TRIAGE') {
+          if (
+            store.episodes[idx].statut === 'ATTENTE_CONSTANTES' ||
+            store.episodes[idx].statut === 'TRIAGE'
+          ) {
             store.episodes[idx].statut = 'ATTENTE_MEDECIN';
           }
+          syncedIds.push(item.id);
+        } else {
+          rejected.push({id: item.id, reason: 'Épisode introuvable ou déjà clôturé.'});
         }
-      } else if (item.type === 'CONSULTATION' && item.payload?.episodeId) {
+        continue;
+      }
+
+      if (item.type === 'CONSULTATION' && item.payload?.episodeId) {
+        if (session.role !== 'medecin') {
+          rejected.push({id: item.id, reason: 'Seul un médecin peut valider une consultation.'});
+          continue;
+        }
         const idx = store.episodes.findIndex((e) => e.id === item.payload.episodeId);
-        if (idx >= 0) {
-          store.episodes[idx].consultation = item.payload;
-          store.episodes[idx].statut = 'CLOTURE';
+        if (idx < 0) {
+          rejected.push({id: item.id, reason: 'Épisode introuvable.'});
+          continue;
         }
-        // Create pending lab orders for each requested exam
-        const exams = Array.isArray(item.payload.examensDemandes) ? item.payload.examensDemandes : [];
+        if (store.episodes[idx].statut === 'CLOTURE' || store.episodes[idx].consultation) {
+          rejected.push({
+            id: item.id,
+            reason: 'Une consultation validée est immuable et ne peut être modifiée.',
+          });
+          continue;
+        }
+        store.episodes[idx].consultation = {
+          ...item.payload,
+          medecinNom: session.displayName,
+        };
+        store.episodes[idx].statut = 'CLOTURE';
+
+        const exams = Array.isArray(item.payload.examensDemandes)
+          ? item.payload.examensDemandes
+          : [];
         for (const exam of exams) {
           const existsLab = store.labResults.some(
             (l) => l.episodeId === item.payload.episodeId && l.examen === exam,
@@ -624,55 +1350,109 @@ async function startServer() {
               episodeId: item.payload.episodeId,
               patientImu: item.payload.patientImu,
               examen: exam,
-              categorie: exam.toLowerCase().includes('radio') || exam.toLowerCase().includes('ecg') ? 'Imagerie' : 'Biologie',
+              categorie:
+                exam.toLowerCase().includes('radio') || exam.toLowerCase().includes('ecg')
+                  ? 'Imagerie'
+                  : 'Biologie',
               statut: 'Demandé',
-              demandePar: item.payload.medecinNom,
+              demandePar: session.displayName,
               demandeAt: item.payload.recordedAt,
             });
           }
         }
-      } else if (item.type === 'LAB_RESULT' && item.payload?.id) {
+        syncedIds.push(item.id);
+        continue;
+      }
+
+      if (item.type === 'LAB_RESULT' && item.payload?.id) {
+        if (!['laborantin', 'medecin'].includes(session.role)) {
+          rejected.push({id: item.id, reason: 'Seul un laborantin peut déposer un résultat d’analyse.'});
+          continue;
+        }
         const idx = store.labResults.findIndex((l) => l.id === item.payload.id);
         if (idx >= 0) {
-          store.labResults[idx] = {...store.labResults[idx], ...item.payload};
+          store.labResults[idx] = {
+            ...store.labResults[idx],
+            statut: item.payload.statut,
+            resultat: item.payload.resultat,
+            conclusion: item.payload.conclusion,
+            laborantinNom: session.displayName,
+            resultatAt: item.payload.resultatAt || new Date().toISOString(),
+          };
         } else {
           store.labResults.unshift(item.payload);
         }
-      } else if (item.type === 'PHARMACY_DISPENSE' && item.payload?.episodeId) {
+        syncedIds.push(item.id);
+        continue;
+      }
+
+      if (item.type === 'PHARMACY_DISPENSE' && item.payload?.episodeId) {
+        if (session.role !== 'pharmacien') {
+          rejected.push({id: item.id, reason: 'Seul un pharmacien peut confirmer la délivrance.'});
+          continue;
+        }
         const idx = store.episodes.findIndex((e) => e.id === item.payload.episodeId);
         if (idx >= 0 && store.episodes[idx].consultation) {
-          store.episodes[idx].consultation.delivrancePharmacie = item.payload.delivrance;
+          store.episodes[idx].consultation.delivrancePharmacie = {
+            ...item.payload.delivrance,
+            delivre: true,
+            pharmacienNom: session.displayName,
+            delivreAt: new Date().toISOString(),
+          };
+          syncedIds.push(item.id);
+        } else {
+          rejected.push({id: item.id, reason: 'Ordonnance introuvable.'});
         }
-      } else if (item.type === 'APPOINTMENT_CREATE' && item.payload?.id) {
+        continue;
+      }
+
+      if (item.type === 'APPOINTMENT_CREATE' && item.payload?.id) {
+        if (!['accueil', 'medecin', 'admin_etablissement', 'admin_national'].includes(session.role)) {
+          rejected.push({id: item.id, reason: 'Rôle non autorisé à programmer un rendez-vous.'});
+          continue;
+        }
         const idx = store.appointments.findIndex((a) => a.id === item.payload.id);
         if (idx >= 0) {
           store.appointments[idx] = {...store.appointments[idx], ...item.payload};
         } else {
-          store.appointments.unshift(item.payload);
+          store.appointments.unshift({...item.payload, creePar: session.displayName});
         }
-      } else if (item.type === 'AUDIT' && item.payload?.id) {
+        syncedIds.push(item.id);
+        continue;
+      }
+
+      if (item.type === 'AUDIT' && item.payload?.id) {
         const exists = store.auditLogs.some((a) => a.id === item.payload.id);
         if (!exists) {
           const prevHash =
             store.auditLogs.length > 0
               ? store.auditLogs[store.auditLogs.length - 1].hash
               : '0000000000000000000000000000000000000000000000000000000000000000';
-          const hash = computeAuditHash(item.payload, prevHash);
-          store.auditLogs.push({...item.payload, prevHash, hash});
+          const stamped = {
+            ...item.payload,
+            acteurNom: session.displayName,
+            acteurRole: ROLE_DISPLAY_PUBLIC[session.role] || session.role,
+            etablissement: session.etablissement,
+          };
+          const hash = computeAuditHash(stamped, prevHash);
+          store.auditLogs.push({...stamped, prevHash, hash});
         }
+        syncedIds.push(item.id);
+        continue;
       }
 
-      syncedIds.push(item.id);
+      rejected.push({id: item.id, reason: 'Type de synchronisation inconnu.'});
     }
 
     saveStore(store);
-    res.json({syncedIds, store});
+    res.json({syncedIds, rejected, store: filterStoreForSession(store, session)});
   });
 
-  app.post('/api/otp/create', (req, res) => {
+  app.post('/api/otp/create', requireAuth, (req: AuthenticatedRequest, res) => {
+    const session = req.authSession!;
     const {patientImu} = req.body || {};
-    if (!patientImu) {
-      res.status(400).json({error: 'Numéro DMU requis'});
+    if (session.role !== 'patient' || patientImu !== session.identifiant) {
+      res.status(403).json({error: 'Seul le patient titulaire peut générer son code d’autorisation.'});
       return;
     }
     store = loadStore();
@@ -692,16 +1472,33 @@ async function startServer() {
     res.json({otp});
   });
 
-  app.post('/api/otp/revoke', (req, res) => {
+  app.post('/api/otp/revoke', requireAuth, (req: AuthenticatedRequest, res) => {
+    const session = req.authSession!;
     const {patientImu} = req.body || {};
+    if (session.role !== 'patient' || patientImu !== session.identifiant) {
+      res.status(403).json({error: 'Seul le patient titulaire peut révoquer son code d’autorisation.'});
+      return;
+    }
     store = loadStore();
     store.otps = store.otps.map((o) => (o.patientImu === patientImu ? {...o, revoked: true} : o));
     saveStore(store);
     res.json({ok: true});
   });
 
-  app.post('/api/otp/verify', (req, res) => {
+  app.post('/api/otp/verify', requireAuth, (req: AuthenticatedRequest, res) => {
+    const session = req.authSession!;
+    if (session.role !== 'medecin') {
+      res.status(403).json({error: 'Seul un médecin habilité peut valider un code d’autorisation.'});
+      return;
+    }
     const {patientImu, code} = req.body || {};
+    if (!checkRateLimit(`otp:${session.identifiant}:${patientImu}`, 8, 5 * 60 * 1000)) {
+      res.status(429).json({
+        valid: false,
+        error: 'Trop de tentatives de code. Patientez 5 minutes ou demandez un nouveau code au patient.',
+      });
+      return;
+    }
     store = loadStore();
     const now = Date.now();
     const match = store.otps.find(
@@ -713,7 +1510,10 @@ async function startServer() {
         o.expiresAt > now,
     );
     if (!match) {
-      res.status(403).json({valid: false, error: 'Code d’autorisation invalide, expiré ou révoqué par le patient.'});
+      res.status(403).json({
+        valid: false,
+        error: 'Code d’autorisation invalide, expiré ou révoqué par le patient.',
+      });
       return;
     }
     match.used = true;

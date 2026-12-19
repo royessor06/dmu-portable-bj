@@ -6,7 +6,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // 2. Global Hardened Primitives
+    // 2. Global Hardened Primitives & Multi-User RBAC Helpers
     function incoming() {
       return request.resource.data;
     }
@@ -27,18 +27,71 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isAdmin() {
+    function isValidEmailId(emailId) {
+      return emailId is string
+        && emailId.size() >= 5
+        && emailId.size() <= 160
+        && emailId.matches('^[a-z0-9._%+\\-]+@[a-z0-9.\\-]+\\.[a-z]{2,}$');
+    }
+
+    function userEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function hasActiveAuth() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/authorizations/$(userEmailLower()))
+        && get(/databases/$(database)/documents/authorizations/$(userEmailLower())).data.actif == true;
+    }
+
+    function userAuth() {
+      return get(/databases/$(database)/documents/authorizations/$(userEmailLower())).data;
+    }
+
+    function isNationalAdmin() {
       return isVerifiedUser() && (
+        request.auth.token.email == 'savyroyessor@gmail.com' ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        request.auth.token.email == 'savyroyessor@gmail.com'
+        (hasActiveAuth() && userAuth().role == 'admin_national')
       );
+    }
+
+    function isEstablishmentAdmin() {
+      return hasActiveAuth() && userAuth().role == 'admin_etablissement';
+    }
+
+    function hasRole(roleName) {
+      return hasActiveAuth() && userAuth().role == roleName;
+    }
+
+    function hasRoleIn(roles) {
+      return hasActiveAuth() && userAuth().role in roles;
+    }
+
+    function userEstablishment() {
+      return userAuth().etablissement;
+    }
+
+    function isPatientSelf(imu) {
+      return hasActiveAuth()
+        && userAuth().role == 'patient'
+        && userAuth().identifiant == imu;
     }
 
     function isOwner(uid) {
       return isVerifiedUser() && request.auth.uid == uid;
     }
 
-    // 3. Entity Validation Helpers
+    function doctorGrantId(patientImu) {
+      return 'GRANT-' + patientImu + '-' + request.auth.uid;
+    }
+
+    function hasActiveDoctorGrant(patientImu) {
+      return exists(/databases/$(database)/documents/accessGrants/$(doctorGrantId(patientImu)))
+        && get(/databases/$(database)/documents/accessGrants/$(doctorGrantId(patientImu))).data.expiresAtMs > request.time.toMillis();
+    }
+
+    // 3. Entity Validation Blueprints (Anti-Update-Gap)
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'activeEstablishment', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'activeEstablishment', 'createdAt', 'updatedAt'])
@@ -57,6 +110,53 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidAuthorization(data, authEmail) {
+      return data.keys().hasAll([
+          'email', 'role', 'identifiant', 'nomComplet', 'etablissement',
+          'actif', 'grantedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'email', 'role', 'identifiant', 'nomComplet', 'etablissement',
+          'actif', 'grantedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.email is string && data.email == authEmail && isValidEmailId(data.email)
+        && data.role in [
+          'patient', 'accueil', 'infirmier', 'medecin',
+          'laborantin', 'pharmacien', 'admin_etablissement', 'admin_national'
+        ]
+        && data.identifiant is string && data.identifiant.size() >= 3 && data.identifiant.size() <= 40
+        && data.nomComplet is string && data.nomComplet.size() >= 2 && data.nomComplet.size() <= 120
+        && data.etablissement is string && data.etablissement.size() >= 2 && data.etablissement.size() <= 120
+        && data.actif is bool
+        && data.grantedByUid is string && isValidId(data.grantedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAccessGrant(data) {
+      return data.keys().hasAll([
+          'ownerId', 'patientId', 'patientImu', 'doctorUid', 'doctorEmail',
+          'mode', 'motif', 'auditLogId', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'patientId', 'patientImu', 'doctorUid', 'doctorEmail',
+          'mode', 'motif', 'auditLogId', 'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && isValidId(data.ownerId)
+        && data.patientId is string && isValidId(data.patientId)
+        && data.patientImu is string && data.patientImu.size() >= 6 && data.patientImu.size() <= 40
+        && data.patientImu.matches('^IMU-BJ-[0-9]{4}-[0-9]{4,8}$')
+        && data.doctorUid is string && isValidId(data.doctorUid)
+        && data.doctorEmail is string && data.doctorEmail.size() >= 5 && data.doctorEmail.size() <= 160
+        && data.mode in ['OTP', 'BRIS_DE_GLACE']
+        && data.motif is string && data.motif.size() >= 4 && data.motif.size() <= 300
+        && data.auditLogId is string && isValidId(data.auditLogId)
+        && data.expiresAtMs is number
+        && data.expiresAtMs > request.time.toMillis()
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidPatient(data) {
       return data.keys().hasAll([
           'ownerId', 'imu', 'nom', 'prenom', 'dateNaissance', 'sexe',
@@ -66,7 +166,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'imu', 'npi', 'nom', 'prenom', 'dateNaissance', 'sexe',
-          'adresse', 'telephone', 'groupeSanguin', 'photoUrl', 'photoHash',
+          'adresse', 'telephone', 'email', 'etablissement', 'groupeSanguin', 'photoUrl', 'photoHash',
           'allergies', 'pathologies', 'vaccinations', 'traitementsActifs',
           'contactsUrgence', 'couverture', 'antecedentsComplets',
           'hospitalisations', 'chirurgies', 'compteActive',
@@ -82,6 +182,8 @@ service cloud.firestore {
         && data.sexe in ['F', 'M']
         && (!('adresse' in data) || (data.adresse is string && data.adresse.size() <= 160))
         && (!('telephone' in data) || (data.telephone is string && data.telephone.size() <= 32))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && (!('etablissement' in data) || (data.etablissement is string && data.etablissement.size() <= 120))
         && data.groupeSanguin in ['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-']
         && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 256))
         && data.photoHash is string && data.photoHash.size() >= 8 && data.photoHash.size() <= 128
@@ -112,7 +214,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'identifiant', 'nomComplet', 'role', 'etablissement',
-          'service', 'numeroOrdre', 'compteActive', 'actif', 'createdAt', 'updatedAt'
+          'service', 'numeroOrdre', 'email', 'compteActive', 'actif', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && isValidId(data.ownerId)
         && data.identifiant is string && data.identifiant.size() >= 3 && data.identifiant.size() <= 40
@@ -124,6 +226,7 @@ service cloud.firestore {
         && data.etablissement is string && data.etablissement.size() >= 2 && data.etablissement.size() <= 120
         && data['service'] is string && data['service'].size() >= 2 && data['service'].size() <= 120
         && (!('numeroOrdre' in data) || (data.numeroOrdre is string && data.numeroOrdre.size() <= 60))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
         && data.compteActive is bool
         && data.actif is bool
         && data.createdAt is timestamp
@@ -264,8 +367,8 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || isNationalAdmin());
+      allow list: if isNationalAdmin();
       allow create: if isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
@@ -273,143 +376,307 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isValidUserProfile(incoming(), userId)
-        && (isOwner(userId) || isAdmin())
+        && (isOwner(userId) || isNationalAdmin())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'activeEstablishment', 'updatedAt']);
-      allow delete: if isValidId(userId) && isAdmin();
+      allow delete: if isValidId(userId) && isNationalAdmin();
     }
 
     match /admins/{userId} {
-      allow get: if isValidId(userId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(userId) && isAdmin()
+      allow get: if isValidId(userId) && isNationalAdmin();
+      allow list: if isNationalAdmin();
+      allow create: if isValidId(userId) && isNationalAdmin()
         && isValidAdminAccount(incoming(), userId)
         && incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
+    match /authorizations/{authEmail} {
+      allow get: if isValidEmailId(authEmail) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        userEmailLower() == authEmail ||
+        (isEstablishmentAdmin() && (resource == null || existing().etablissement == userEstablishment()))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        (isEstablishmentAdmin() && resource.data.etablissement == userEstablishment())
+      );
+      allow create: if isValidEmailId(authEmail)
+        && isVerifiedUser()
+        && isValidAuthorization(incoming(), authEmail)
+        && incoming().grantedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isNationalAdmin() ||
+          (
+            isEstablishmentAdmin()
+            && incoming().etablissement == userEstablishment()
+            && incoming().role in ['patient', 'accueil', 'infirmier', 'medecin', 'laborantin', 'pharmacien']
+          )
+        );
+      allow update: if isValidEmailId(authEmail)
+        && isVerifiedUser()
+        && isValidAuthorization(incoming(), authEmail)
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().grantedByUid == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'role', 'identifiant', 'nomComplet', 'etablissement', 'actif', 'grantedByUid', 'updatedAt'
+        ])
+        && (
+          isNationalAdmin() ||
+          (
+            isEstablishmentAdmin()
+            && existing().etablissement == userEstablishment()
+            && incoming().etablissement == userEstablishment()
+            && existing().role != 'admin_national'
+            && incoming().role in ['patient', 'accueil', 'infirmier', 'medecin', 'laborantin', 'pharmacien']
+          )
+        );
+      allow delete: if isValidEmailId(authEmail) && isNationalAdmin();
+    }
+
+    match /accessGrants/{grantId} {
+      allow get: if isValidId(grantId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        (resource == null && hasRole('medecin')) ||
+        (resource != null && (existing().doctorUid == request.auth.uid || isPatientSelf(existing().patientImu)))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        resource.data.doctorUid == request.auth.uid ||
+        isPatientSelf(resource.data.patientImu)
+      );
+      allow create: if isValidId(grantId)
+        && isVerifiedUser()
+        && isValidAccessGrant(incoming())
+        && (isNationalAdmin() || hasRole('medecin'))
+        && incoming().ownerId == request.auth.uid
+        && incoming().doctorUid == request.auth.uid
+        && grantId == doctorGrantId(incoming().patientImu)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/patients/$(incoming().patientId))
+        && existsAfter(/databases/$(database)/documents/auditLogs/$(incoming().auditLogId));
+      allow update: if isValidId(grantId)
+        && isVerifiedUser()
+        && isValidAccessGrant(incoming())
+        && (isNationalAdmin() || (hasRole('medecin') && existing().doctorUid == request.auth.uid))
+        && incoming().ownerId == existing().ownerId
+        && incoming().patientId == existing().patientId
+        && incoming().patientImu == existing().patientImu
+        && incoming().doctorUid == existing().doctorUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().auditLogId != existing().auditLogId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'mode', 'motif', 'auditLogId', 'expiresAtMs', 'updatedAt'
+        ])
+        && existsAfter(/databases/$(database)/documents/auditLogs/$(incoming().auditLogId));
+      allow delete: if isValidId(grantId) && isNationalAdmin();
+    }
+
     match /patients/{patientId} {
-      allow get: if isValidId(patientId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(patientId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        hasRoleIn(['accueil', 'infirmier', 'medecin', 'laborantin', 'pharmacien']) ||
+        (resource != null && isPatientSelf(existing().imu)) ||
+        (isEstablishmentAdmin() && (
+          resource == null ||
+          ('etablissement' in existing() && existing().etablissement == userEstablishment()) ||
+          existing().ownerId == request.auth.uid
+        ))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        isPatientSelf(resource.data.imu) ||
+        hasRoleIn(['accueil', 'infirmier', 'medecin', 'laborantin', 'pharmacien']) ||
+        (isEstablishmentAdmin() && (
+          ('etablissement' in resource.data && resource.data.etablissement == userEstablishment()) ||
+          resource.data.ownerId == request.auth.uid
+        ))
+      );
       allow create: if isValidId(patientId)
         && isVerifiedUser()
         && isValidPatient(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (isNationalAdmin() || hasRoleIn(['accueil', 'admin_etablissement']));
       allow update: if isValidId(patientId)
         && isVerifiedUser()
         && isValidPatient(incoming())
-        && (existing().ownerId == request.auth.uid || isAdmin())
         && incoming().ownerId == existing().ownerId
         && incoming().imu == existing().imu
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'npi', 'nom', 'prenom', 'dateNaissance', 'sexe', 'adresse', 'telephone',
-          'groupeSanguin', 'photoUrl', 'photoHash', 'allergies', 'pathologies',
-          'vaccinations', 'traitementsActifs', 'contactsUrgence', 'couverture',
-          'antecedentsComplets', 'hospitalisations', 'chirurgies', 'compteActive',
-          'derniereMaj', 'updatedAt'
-        ]);
-      allow delete: if isValidId(patientId) && isAdmin();
+        && (
+          // Tier 1: National Admin
+          isNationalAdmin() ||
+          // Tier 2: Patient updating only contact & address fields (medical history read-only)
+          (
+            isPatientSelf(existing().imu)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'telephone', 'adresse', 'contactsUrgence', 'derniereMaj', 'updatedAt'
+            ])
+          ) ||
+          // Tier 3: Reception / Establishment Admin updating administrative fields only
+          (
+            hasRoleIn(['accueil', 'admin_etablissement'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'npi', 'nom', 'prenom', 'dateNaissance', 'sexe', 'adresse', 'telephone',
+              'email', 'etablissement', 'contactsUrgence', 'couverture', 'compteActive',
+              'derniereMaj', 'updatedAt'
+            ])
+          ) ||
+          // Tier 4: Doctor updating clinical record ONLY with active traced OTP or Bris de glace grant
+          (
+            hasRole('medecin')
+            && hasActiveDoctorGrant(existing().imu)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'allergies', 'pathologies', 'vaccinations', 'traitementsActifs',
+              'antecedentsComplets', 'hospitalisations', 'chirurgies',
+              'derniereMaj', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(patientId) && isNationalAdmin();
     }
 
     match /staffMembers/{staffId} {
-      allow get: if isValidId(staffId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(staffId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        (isEstablishmentAdmin() && (resource == null || existing().etablissement == userEstablishment()))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        (isEstablishmentAdmin() && resource.data.etablissement == userEstablishment())
+      );
       allow create: if isValidId(staffId)
         && isVerifiedUser()
         && isValidStaffMember(incoming())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isNationalAdmin() ||
+          (
+            isEstablishmentAdmin()
+            && incoming().etablissement == userEstablishment()
+            && incoming().role != 'admin_national'
+          )
+        );
       allow update: if isValidId(staffId)
         && isVerifiedUser()
         && isValidStaffMember(incoming())
-        && (existing().ownerId == request.auth.uid || isAdmin())
         && incoming().ownerId == existing().ownerId
         && incoming().identifiant == existing().identifiant
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'nomComplet', 'role', 'etablissement', 'service', 'numeroOrdre',
-          'compteActive', 'actif', 'updatedAt'
-        ]);
-      allow delete: if isValidId(staffId) && isAdmin();
+          'email', 'compteActive', 'actif', 'updatedAt'
+        ])
+        && (
+          isNationalAdmin() ||
+          (
+            isEstablishmentAdmin()
+            && existing().etablissement == userEstablishment()
+            && incoming().etablissement == userEstablishment()
+            && existing().role != 'admin_national'
+            && incoming().role != 'admin_national'
+          )
+        );
+      allow delete: if isValidId(staffId) && isNationalAdmin();
     }
 
     match /episodes/{episodeId} {
-      allow get: if isValidId(episodeId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(episodeId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        hasRoleIn(['accueil', 'infirmier', 'medecin', 'pharmacien']) ||
+        (resource != null && isPatientSelf(existing().patientImu)) ||
+        (isEstablishmentAdmin() && (resource == null || existing().etablissement == userEstablishment()))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        isPatientSelf(resource.data.patientImu) ||
+        hasRoleIn(['accueil', 'infirmier', 'medecin', 'pharmacien']) ||
+        (isEstablishmentAdmin() && resource.data.etablissement == userEstablishment())
+      );
       allow create: if isValidId(episodeId)
         && isVerifiedUser()
         && isValidEpisode(incoming())
+        && (isNationalAdmin() || hasRoleIn(['accueil', 'infirmier', 'medecin', 'admin_etablissement']))
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/patients/$(incoming().patientId))
-        && get(/databases/$(database)/documents/patients/$(incoming().patientId)).data.ownerId == request.auth.uid;
+        && exists(/databases/$(database)/documents/patients/$(incoming().patientId));
       allow update: if isValidId(episodeId)
         && isVerifiedUser()
         && isValidEpisode(incoming())
-        && (existing().ownerId == request.auth.uid || isAdmin())
         && incoming().ownerId == existing().ownerId
         && incoming().patientId == existing().patientId
         && incoming().patientImu == existing().patientImu
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin() ||
+          isNationalAdmin() ||
           (
             existing().statut != 'CLOTURE' && (
-              // Action: Record Nurse Vitals
-              (incoming().statut in ['ATTENTE_MEDECIN', 'EN_CONSULTATION']
+              // Action: Nurse or Doctor records Vitals
+              (hasRoleIn(['infirmier', 'medecin'])
+                && incoming().statut in ['ATTENTE_MEDECIN', 'EN_CONSULTATION']
                 && incoming().diff(existing()).affectedKeys().hasOnly(['vitals', 'statut', 'updatedAt'])) ||
-              // Action: Record Doctor Consultation & Close
-              (incoming().statut == 'CLOTURE'
+              // Action: Doctor closes Consultation (requires active traced OTP or Bris de glace grant)
+              (hasRole('medecin')
+                && hasActiveDoctorGrant(existing().patientImu)
+                && incoming().statut == 'CLOTURE'
                 && incoming().diff(existing()).affectedKeys().hasOnly(['consultation', 'statut', 'updatedAt']))
             )
           ) ||
           (
-            // Action: Pharmacist records medication dispensation on closed consultation without altering diagnosis
-            existing().statut == 'CLOTURE'
+            // Action: Pharmacist records medication dispensation on closed consultation without altering diagnosis or prescription
+            hasRole('pharmacien')
+              && existing().statut == 'CLOTURE'
               && incoming().statut == 'CLOTURE'
               && ('consultation' in existing())
               && ('consultation' in incoming())
               && incoming().consultation.id == existing().consultation.id
               && incoming().consultation.diagnostic == existing().consultation.diagnostic
+              && incoming().consultation.ordonnance == existing().consultation.ordonnance
               && incoming().diff(existing()).affectedKeys().hasOnly(['consultation', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(episodeId) && isAdmin();
+      allow delete: if isValidId(episodeId) && isNationalAdmin();
     }
 
     match /labResults/{labId} {
-      allow get: if isValidId(labId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(labId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        hasRoleIn(['medecin', 'laborantin', 'admin_etablissement']) ||
+        (resource != null && isPatientSelf(existing().patientImu))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        isPatientSelf(resource.data.patientImu) ||
+        hasRoleIn(['medecin', 'laborantin', 'admin_etablissement'])
+      );
       allow create: if isValidId(labId)
         && isVerifiedUser()
         && isValidLabResult(incoming())
+        && (isNationalAdmin() || hasRoleIn(['medecin', 'laborantin']))
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/patients/$(incoming().patientId))
-        && get(/databases/$(database)/documents/patients/$(incoming().patientId)).data.ownerId == request.auth.uid;
+        && exists(/databases/$(database)/documents/patients/$(incoming().patientId));
       allow update: if isValidId(labId)
         && isVerifiedUser()
         && isValidLabResult(incoming())
-        && (existing().ownerId == request.auth.uid || isAdmin())
+        && (isNationalAdmin() || hasRole('laborantin'))
         && incoming().ownerId == existing().ownerId
         && incoming().patientId == existing().patientId
         && incoming().patientImu == existing().patientImu
@@ -419,26 +686,34 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'statut', 'resultat', 'conclusion', 'laborantinNom', 'resultatAt', 'updatedAt'
         ]);
-      allow delete: if isValidId(labId) && isAdmin();
+      allow delete: if isValidId(labId) && isNationalAdmin();
     }
 
     match /appointments/{appointmentId} {
-      allow get: if isValidId(appointmentId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(appointmentId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        hasRoleIn(['accueil', 'infirmier', 'medecin']) ||
+        (resource != null && isPatientSelf(existing().patientImu)) ||
+        (isEstablishmentAdmin() && (resource == null || existing().etablissement == userEstablishment()))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        isPatientSelf(resource.data.patientImu) ||
+        hasRoleIn(['accueil', 'infirmier', 'medecin']) ||
+        (isEstablishmentAdmin() && resource.data.etablissement == userEstablishment())
+      );
       allow create: if isValidId(appointmentId)
         && isVerifiedUser()
         && isValidAppointment(incoming())
+        && (isNationalAdmin() || hasRoleIn(['accueil', 'medecin', 'admin_etablissement']))
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/patients/$(incoming().patientId))
-        && get(/databases/$(database)/documents/patients/$(incoming().patientId)).data.ownerId == request.auth.uid;
+        && exists(/databases/$(database)/documents/patients/$(incoming().patientId));
       allow update: if isValidId(appointmentId)
         && isVerifiedUser()
         && isValidAppointment(incoming())
-        && (existing().ownerId == request.auth.uid || isAdmin())
+        && (isNationalAdmin() || hasRoleIn(['accueil', 'medecin', 'admin_etablissement']))
         && incoming().ownerId == existing().ownerId
         && incoming().patientId == existing().patientId
         && incoming().patientImu == existing().patientImu
@@ -447,28 +722,33 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'statut', 'dateHeure', 'service', 'medecinNom', 'motif', 'updatedAt'
         ]);
-      allow delete: if isValidId(appointmentId) && isAdmin();
+      allow delete: if isValidId(appointmentId) && isNationalAdmin();
     }
 
     match /otpConsents/{otpId} {
-      allow get: if isValidId(otpId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(otpId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        hasRole('medecin') ||
+        (resource != null && isPatientSelf(existing().patientImu))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        isPatientSelf(resource.data.patientImu) ||
+        hasRole('medecin')
+      );
       allow create: if isValidId(otpId)
         && isVerifiedUser()
         && isValidOtpConsent(incoming())
+        && (isNationalAdmin() || isPatientSelf(incoming().patientImu))
         && incoming().ownerId == request.auth.uid
         && incoming().revoked == false
         && incoming().used == false
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/patients/$(incoming().patientId))
-        && get(/databases/$(database)/documents/patients/$(incoming().patientId)).data.ownerId == request.auth.uid;
+        && exists(/databases/$(database)/documents/patients/$(incoming().patientId));
       allow update: if isValidId(otpId)
         && isVerifiedUser()
         && isValidOtpConsent(incoming())
-        && (existing().ownerId == request.auth.uid || isAdmin())
         && incoming().ownerId == existing().ownerId
         && incoming().patientId == existing().patientId
         && incoming().patientImu == existing().patientImu
@@ -480,28 +760,38 @@ service cloud.firestore {
         && existing().revoked == false
         && existing().used == false
         && (
-          // Action: Revoke OTP
-          (incoming().revoked == true && incoming().used == false
+          // Action: Patient revokes own OTP
+          ((isNationalAdmin() || isPatientSelf(existing().patientImu))
+            && incoming().revoked == true && incoming().used == false
             && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'updatedAt'])) ||
-          // Action: Consume OTP
-          (incoming().used == true && incoming().revoked == false
+          // Action: Doctor consumes OTP
+          ((isNationalAdmin() || hasRole('medecin'))
+            && incoming().used == true && incoming().revoked == false
             && incoming().diff(existing()).affectedKeys().hasOnly(['used', 'updatedAt']))
         );
-      allow delete: if isValidId(otpId) && isAdmin();
+      allow delete: if isValidId(otpId) && isNationalAdmin();
     }
 
     match /auditLogs/{auditId} {
-      allow get: if isValidId(auditId) && isVerifiedUser()
-        && (existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser()
-        && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(auditId) && isVerifiedUser() && (
+        isNationalAdmin() ||
+        hasRole('medecin') ||
+        (resource != null && isPatientSelf(existing().patientImu)) ||
+        (isEstablishmentAdmin() && (resource == null || existing().etablissement == userEstablishment()))
+      );
+      allow list: if isVerifiedUser() && (
+        isNationalAdmin() ||
+        isPatientSelf(resource.data.patientImu) ||
+        hasRole('medecin') ||
+        (isEstablishmentAdmin() && resource.data.etablissement == userEstablishment())
+      );
       allow create: if isValidId(auditId)
         && isVerifiedUser()
         && isValidAuditLog(incoming())
+        && (isNationalAdmin() || hasActiveAuth())
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/patients/$(incoming().patientId))
-        && get(/databases/$(database)/documents/patients/$(incoming().patientId)).data.ownerId == request.auth.uid;
+        && exists(/databases/$(database)/documents/patients/$(incoming().patientId));
       allow update, delete: if false;
     }
   }

@@ -289,34 +289,36 @@ export function VerificationFhirWorkspace({patients}: VerificationFhirWorkspaceP
             />
           </label>
 
-          <div className="space-y-2 border-t border-slate-100 pt-4">
-            <span className="block text-xs font-medium text-slate-600">
-              Vérifier une carte d’exemple :
-            </span>
-            <div className="flex flex-wrap gap-2">
-              {patients.map((p) => (
+          {patients.length > 0 && (
+            <div className="space-y-2 border-t border-slate-100 pt-4">
+              <span className="block text-xs font-medium text-slate-600">
+                Vérifier une carte d’exemple :
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {patients.map((p) => (
+                  <button
+                    key={p.imu}
+                    type="button"
+                    onClick={() => handleVerifyPatientCard(p, false)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:border-teal-600 hover:bg-teal-50"
+                  >
+                    <QrCode className="h-3.5 w-3.5 text-teal-700" />
+                    {p.prenom} {p.nom}
+                  </button>
+                ))}
+              </div>
+              {patients[0] && (
                 <button
-                  key={p.imu}
                   type="button"
-                  onClick={() => handleVerifyPatientCard(p, false)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:border-teal-600 hover:bg-teal-50"
+                  onClick={() => handleVerifyPatientCard(patients[0], true)}
+                  className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100"
                 >
-                  <QrCode className="h-3.5 w-3.5 text-teal-700" />
-                  {p.prenom} {p.nom}
+                  <Wrench className="h-3.5 w-3.5" />
+                  Simuler une carte falsifiée
                 </button>
-              ))}
+              )}
             </div>
-            {patients[0] && (
-              <button
-                type="button"
-                onClick={() => handleVerifyPatientCard(patients[0], true)}
-                className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800 hover:bg-red-100"
-              >
-                <Wrench className="h-3.5 w-3.5" />
-                Simuler une carte falsifiée
-              </button>
-            )}
-          </div>
+          )}
         </div>
 
         <div className="xl:col-span-7">
