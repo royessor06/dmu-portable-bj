@@ -228,10 +228,9 @@ export function PharmacyWorkspace({
                       </label>
                       <input
                         type="text"
-                        required
+                        readOnly
                         value={pharmacienNom}
-                        onChange={(e) => setPharmacienNom(e.target.value)}
-                        className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 focus:outline-none"
                       />
                     </div>
                     <div>

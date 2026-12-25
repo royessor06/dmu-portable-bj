@@ -26,6 +26,7 @@ interface AdminWorkspaceProps {
   episodes: CareEpisode[];
   labResults: LabExamResult[];
   auditLogs: AuditEventRecord[];
+  authToken?: string | null;
   onUpsertStaff: (staffMember: StaffAccount, isNew: boolean) => Promise<void>;
 }
 
@@ -51,10 +52,124 @@ export function AdminWorkspace({
   episodes,
   labResults,
   auditLogs,
+  authToken,
   onUpsertStaff,
 }: AdminWorkspaceProps) {
   const isNational = role === 'admin_national';
   const [tab, setTab] = useState<AdminTab>('staff');
+  const [auditCheck, setAuditCheck] = useState<{
+    valid: boolean;
+    totalEntries: number;
+    latestHash?: string;
+    reason?: string | null;
+  } | null>(null);
+  const [checkingAudit, setCheckingAudit] = useState(false);
+
+  const [dbEsts, setDbEsts] = useState<
+    Array<{
+      id: string;
+      code: string;
+      nom: string;
+      type: string;
+      departement: string;
+      commune: string;
+      activeStaffCount: number;
+      services: Array<{id: string; nom: string; categorie: string}>;
+    }>
+  >([]);
+  const [newEstCode, setNewEstCode] = useState('');
+  const [newEstNom, setNewEstNom] = useState('');
+  const [newEstCommune, setNewEstCommune] = useState('Cotonou');
+  const [newSvcEstId, setNewSvcEstId] = useState('');
+  const [newSvcNom, setNewSvcNom] = useState('');
+  const [orgMessage, setOrgMessage] = useState<string | null>(null);
+  const [orgError, setOrgError] = useState<string | null>(null);
+
+  async function loadEstablishments() {
+    if (!authToken) return;
+    try {
+      const resp = await fetch('/api/establishments', {
+        headers: {Authorization: `Bearer ${authToken}`},
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const list = Array.isArray(data.establishments) ? data.establishments : [];
+        setDbEsts(list);
+        if (!newSvcEstId && list[0]?.id) setNewSvcEstId(list[0].id);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleVerifyAuditChain() {
+    if (!authToken) return;
+    setCheckingAudit(true);
+    try {
+      const resp = await fetch('/api/audit/verify', {
+        headers: {Authorization: `Bearer ${authToken}`},
+      });
+      if (resp.ok) {
+        setAuditCheck(await resp.json());
+      }
+    } finally {
+      setCheckingAudit(false);
+    }
+  }
+
+  async function handleCreateEstablishment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!authToken) return;
+    setOrgMessage(null);
+    setOrgError(null);
+    const resp = await fetch('/api/establishments', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({
+        code: newEstCode,
+        nom: newEstNom,
+        commune: newEstCommune,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      setOrgError(data.error || 'Création impossible.');
+      return;
+    }
+    setNewEstCode('');
+    setNewEstNom('');
+    setOrgMessage(`Établissement « ${data.establishment.nom} » créé.`);
+    await loadEstablishments();
+  }
+
+  async function handleCreateService(e: React.FormEvent) {
+    e.preventDefault();
+    if (!authToken) return;
+    setOrgMessage(null);
+    setOrgError(null);
+    const resp = await fetch('/api/services', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({
+        establishmentId: newSvcEstId,
+        nom: newSvcNom,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      setOrgError(data.error || 'Ajout impossible.');
+      return;
+    }
+    setNewSvcNom('');
+    setOrgMessage(`Service « ${data.service.nom} » ajouté.`);
+    await loadEstablishments();
+  }
 
   const visibleStaff = useMemo(
     () =>
@@ -156,7 +271,10 @@ export function AdminWorkspace({
           </button>
           <button
             type="button"
-            onClick={() => setTab('services')}
+            onClick={() => {
+              setTab('services');
+              loadEstablishments();
+            }}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold ${
               tab === 'services'
                 ? 'bg-white text-slate-900 shadow-xs'
@@ -382,34 +500,149 @@ export function AdminWorkspace({
       )}
 
       {tab === 'services' && (
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
-          {(isNational ? establishments : [activeEstablishment]).map((est) => {
-            const estStaff = staff.filter((s) => s.etablissement === est && s.actif);
-            const estEpisodes = episodes.filter((e) => e.etablissement === est);
-            return (
-              <div key={est} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-slate-900">{est}</h3>
-                  <UserCheck className="h-4 w-4 text-teal-700" />
+        <div className="space-y-6">
+          {(orgMessage || orgError) && (
+            <div
+              className={`rounded-lg border px-4 py-3 text-xs font-medium ${
+                orgError
+                  ? 'border-red-200 bg-red-50 text-red-800'
+                  : 'border-teal-200 bg-teal-50 text-teal-900'
+              }`}
+            >
+              {orgError || orgMessage}
+            </div>
+          )}
+
+          {authToken && (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+              {isNational && (
+                <form
+                  onSubmit={handleCreateEstablishment}
+                  className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
+                >
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    Ajouter un établissement sanitaire
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <input
+                      type="text"
+                      required
+                      value={newEstCode}
+                      onChange={(e) => setNewEstCode(e.target.value)}
+                      placeholder="Code (ex : HZ-PORTO)"
+                      className="rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={newEstNom}
+                      onChange={(e) => setNewEstNom(e.target.value)}
+                      placeholder="Nom de l’établissement"
+                      className="rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={newEstCommune}
+                      onChange={(e) => setNewEstCommune(e.target.value)}
+                      placeholder="Commune"
+                      className="rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800"
+                  >
+                    Créer l’établissement
+                  </button>
+                </form>
+              )}
+
+              <form
+                onSubmit={handleCreateService}
+                className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
+              >
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Ajouter un service hospitalier
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <select
+                    value={newSvcEstId}
+                    onChange={(e) => setNewSvcEstId(e.target.value)}
+                    className="rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                  >
+                    {dbEsts.map((e) => (
+                      <option key={e.id} value={e.id}>
+                        {e.nom}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    required
+                    value={newSvcNom}
+                    onChange={(e) => setNewSvcNom(e.target.value)}
+                    placeholder="Nom du service (ex : Pédiatrie)"
+                    className="rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                  />
                 </div>
-                <div className="text-xs text-slate-600 space-y-1">
-                  <p>
-                    Personnels habilités :{' '}
-                    <strong className="font-mono text-slate-900">{estStaff.length}</strong>
-                  </p>
-                  <p>
-                    Épisodes enregistrés :{' '}
-                    <strong className="font-mono text-slate-900">{estEpisodes.length}</strong>
-                  </p>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  Ajouter le service
+                </button>
+              </form>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+            {(dbEsts.length > 0
+              ? dbEsts.map((e) => ({
+                  name: e.nom,
+                  staffCount: e.activeStaffCount,
+                  services: e.services.map((s) => s.nom),
+                  meta: `${e.code} · ${e.commune}`,
+                }))
+              : (isNational ? establishments : [activeEstablishment]).map((est) => ({
+                  name: est,
+                  staffCount: staff.filter((s) => s.etablissement === est && s.actif).length,
+                  services: Array.from(
+                    new Set(staff.filter((s) => s.etablissement === est).map((s) => s.service)),
+                  ),
+                  meta: 'Établissement actif',
+                }))
+            ).map((est) => {
+              const estEpisodes = episodes.filter((e) => e.etablissement === est.name);
+              return (
+                <div
+                  key={est.name}
+                  className="rounded-xl border border-slate-200 bg-white p-5 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">{est.name}</h3>
+                      <p className="font-mono text-[11px] text-slate-500">{est.meta}</p>
+                    </div>
+                    <UserCheck className="h-4 w-4 text-teal-700 shrink-0" />
+                  </div>
+                  <div className="text-xs text-slate-600 space-y-1">
+                    <p>
+                      Personnels habilités :{' '}
+                      <strong className="font-mono text-slate-900">{est.staffCount}</strong>
+                    </p>
+                    <p>
+                      Épisodes enregistrés :{' '}
+                      <strong className="font-mono text-slate-900">{estEpisodes.length}</strong>
+                    </p>
+                  </div>
+                  <div className="border-t border-slate-100 pt-2 text-xs text-slate-500">
+                    Services ({est.services.length}) :{' '}
+                    {est.services.join(', ') || 'Urgences, Accueil'}
+                  </div>
                 </div>
-                <div className="border-t border-slate-100 pt-2 text-xs text-slate-500">
-                  Services actifs :{' '}
-                  {Array.from(new Set(estStaff.map((s) => s.service))).join(', ') ||
-                    'Urgences, Accueil'}
-                </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       )}
 
@@ -454,9 +687,35 @@ export function AdminWorkspace({
 
       {tab === 'audit' && (
         <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-          <h2 className="text-base font-semibold text-slate-900">
-            Supervision des accès aux dossiers médicaux
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-base font-semibold text-slate-900">
+              Supervision des accès aux dossiers médicaux
+            </h2>
+            {authToken && (
+              <button
+                type="button"
+                disabled={checkingAudit}
+                onClick={handleVerifyAuditChain}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-teal-700" />
+                {checkingAudit ? 'Vérification...' : 'Vérifier l’intégrité de la chaîne'}
+              </button>
+            )}
+          </div>
+          {auditCheck && (
+            <div
+              className={`rounded-lg border px-4 py-2.5 text-xs font-medium ${
+                auditCheck.valid
+                  ? 'border-teal-200 bg-teal-50 text-teal-900'
+                  : 'border-red-200 bg-red-50 text-red-900'
+              }`}
+            >
+              {auditCheck.valid
+                ? `Chaîne intègre : ${auditCheck.totalEntries} entrées vérifiées sans altération.`
+                : `Alerte intégrité : ${auditCheck.reason || 'incohérence détectée'}`}
+            </div>
+          )}
           <div className="divide-y divide-slate-100 text-xs">
             {auditLogs
               .slice()

@@ -7,6 +7,7 @@ interface NurseWorkspaceProps {
   episodes: CareEpisode[];
   patients: PatientRecord[];
   selectedEpisodeId: string | null;
+  actorName: string;
   onSelectEpisode: (episodeId: string) => void;
   isOffline: boolean;
   onSaveVitals: (vitals: VitalsEntry) => Promise<void>;
@@ -17,6 +18,7 @@ export function NurseWorkspace({
   episodes,
   patients,
   selectedEpisodeId,
+  actorName,
   onSelectEpisode,
   isOffline,
   onSaveVitals,
@@ -34,7 +36,7 @@ export function NurseWorkspace({
     ? patients.find((p) => p.imu === selectedEpisode.patientImu) || null
     : null;
 
-  const [infirmierNom, setInfirmierNom] = useState('Inf. Nadège Akpo');
+  const [infirmierNom] = useState(actorName || 'Infirmier de garde');
   const [taSys, setTaSys] = useState('126');
   const [taDia, setTaDia] = useState('80');
   const [temp, setTemp] = useState('37.1');
@@ -451,9 +453,9 @@ export function NurseWorkspace({
                   </label>
                   <input
                     type="text"
+                    readOnly
                     value={infirmierNom}
-                    onChange={(e) => setInfirmierNom(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700 focus:outline-none"
                   />
                 </div>
               </div>

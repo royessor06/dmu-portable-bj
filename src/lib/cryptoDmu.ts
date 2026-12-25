@@ -2,6 +2,48 @@ import {deflateRaw, inflateRaw} from 'pako';
 import type {AuditEventRecord, CareEpisode, PatientRecord, QrPayload, SignedQrArtifact} from '../types/dmu';
 
 const KEYPAIR_STORAGE_KEY = 'dmu_benin_es256_keypair_v1';
+const PUBLIC_KEYS_CACHE_KEY = 'dmu_benin_server_jwks_v1';
+
+interface CachedPublicKey {
+  kid: string;
+  publicJwk: JsonWebKey;
+  status?: string;
+}
+
+export function cacheServerPublicKeys(keys: CachedPublicKey[]): void {
+  try {
+    localStorage.setItem(PUBLIC_KEYS_CACHE_KEY, JSON.stringify(keys));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function getCachedServerPublicKeys(): CachedPublicKey[] {
+  try {
+    const raw = localStorage.getItem(PUBLIC_KEYS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function refreshServerPublicKeys(): Promise<CachedPublicKey[]> {
+  try {
+    const resp = await fetch('/api/qr/public-keys');
+    if (resp.ok) {
+      const data = await resp.json();
+      if (Array.isArray(data.keys) && data.keys.length > 0) {
+        cacheServerPublicKeys(data.keys);
+        return data.keys;
+      }
+    }
+  } catch {
+    // remain offline using cached keys
+  }
+  return getCachedServerPublicKeys();
+}
 
 interface StoredKeyPair {
   kid: string;
@@ -258,6 +300,17 @@ export async function verifyQrOffline(rawInput: string): Promise<OfflineVerifica
 
   try {
     const header = JSON.parse(bytesToUtf8(base64UrlToBytes(headerB64)));
+    if (header.alg !== 'ES256' || typeof header.kid !== 'string' || header.kid.trim().length === 0) {
+      return {
+        validSignature: false,
+        expired: false,
+        reason: 'Algorithme ou identifiant de clé (kid) invalide. Seules les cartes officielles ES256 sont acceptées.',
+        kid: header.kid,
+        alg: header.alg,
+        rawByteSize,
+        verifiedOfflineAt,
+      };
+    }
     const payloadBytes = base64UrlToBytes(payloadB64);
     let payloadJson: string;
     if (header.zip === 'DEF') {
@@ -271,10 +324,33 @@ export async function verifyQrOffline(rawInput: string): Promise<OfflineVerifica
         ? fromCompactWire(parsed as CompactWirePayload)
         : (parsed as QrPayload);
 
-    const keys = await getOrCreateSigningKeys();
+    // Match strictly by header.kid against cached/fetched official server public keys
+    let matchedJwk: JsonWebKey | null = null;
+    let cachedKeys = getCachedServerPublicKeys();
+    const findByKid = (list: CachedPublicKey[]) =>
+      list.find((k) => k.kid === header.kid)?.publicJwk || null;
+
+    matchedJwk = findByKid(cachedKeys);
+    if (!matchedJwk && typeof navigator !== 'undefined' && navigator.onLine) {
+      cachedKeys = await refreshServerPublicKeys();
+      matchedJwk = findByKid(cachedKeys);
+    }
+    if (!matchedJwk) {
+      return {
+        validSignature: false,
+        expired: false,
+        reason: 'Clé publique serveur introuvable pour ce QR code (connectez-vous une fois pour mettre en cache la clé officielle).',
+        kid: header.kid,
+        alg: header.alg,
+        payload,
+        rawByteSize,
+        verifiedOfflineAt,
+      };
+    }
+
     const publicKey = await window.crypto.subtle.importKey(
       'jwk',
-      keys.publicJwk,
+      matchedJwk,
       {name: 'ECDSA', namedCurve: 'P-256'},
       false,
       ['verify'],

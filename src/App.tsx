@@ -28,7 +28,7 @@ import {PatientWorkspace} from './components/PatientWorkspace';
 import {PharmacyWorkspace} from './components/PharmacyWorkspace';
 import {TriageWorkspace} from './components/TriageWorkspace';
 import {VerificationFhirWorkspace} from './components/VerificationFhirWorkspace';
-import {sha256HexClient, signPatientQr} from './lib/cryptoDmu';
+import {refreshServerPublicKeys, sha256HexClient, signPatientQr} from './lib/cryptoDmu';
 import {
   ensureUserProfileAndSeed,
   fsAppendAuditLog,
@@ -217,9 +217,8 @@ export default function App() {
   const seededUidRef = useRef<string | null>(null);
 
   const isOffline = simulatedOffline || browserOffline;
-  const isFirebaseActive = Boolean(
-    session?.authMode === 'firebase' && authReady && firebaseUser,
-  );
+  // Both password and Google Sign-In sessions now share the single PostgreSQL API (zero split-brain)
+  const isFirebaseActive = false;
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -262,9 +261,9 @@ export default function App() {
     setViewMode('login');
   }, []);
 
-  // Load role-filtered state from Express backend ONLY after authentication
+  // Load role-filtered state from unified PostgreSQL backend for BOTH password and Google sessions
   useEffect(() => {
-    if (!session || session.authMode !== 'preregistered' || !authToken) return;
+    if (!session || !authToken) return;
     let cancelled = false;
     async function loadAuthedState() {
       setLoading(true);
@@ -339,9 +338,15 @@ export default function App() {
     };
   }, [session?.authMode, session?.identifier, session?.role, authToken, isOffline, resetSessionOnExpiry]);
 
-  // Connect multi-user Firestore live workspace when authenticated with Firebase Auth
+  // Keep server-side public ES256 JWKS cached locally for offline QR verification
   useEffect(() => {
-    if (!session || session.authMode !== 'firebase' || !authReady || !firebaseUser) return;
+    if (isOffline) return;
+    refreshServerPublicKeys();
+  }, [isOffline]);
+
+  // Legacy Firestore live listener disabled now that PostgreSQL is the single source of truth
+  useEffect(() => {
+    if (!isFirebaseActive || !session || !authReady || !firebaseUser) return;
     let cancelled = false;
     let unsubWorkspace: (() => void) | null = null;
     const activeSession = session;
@@ -431,13 +436,31 @@ export default function App() {
   useEffect(() => {
     if (!activePatient) return;
     let cancelled = false;
-    signPatientQr(activePatient).then((artifact) => {
-      if (!cancelled) setSignedQr(artifact);
-    });
+    async function generateQr() {
+      if (!isOffline && authToken) {
+        try {
+          const resp = await fetch('/api/qr/sign', {
+            method: 'POST',
+            headers: buildAuthHeaders(),
+            body: JSON.stringify({patientImu: activePatient!.imu}),
+          });
+          if (resp.ok) {
+            const artifact = (await resp.json()) as SignedQrArtifact;
+            if (!cancelled) setSignedQr(artifact);
+            return;
+          }
+        } catch {
+          // fall back to local signing when offline
+        }
+      }
+      const localArtifact = await signPatientQr(activePatient!);
+      if (!cancelled) setSignedQr(localArtifact);
+    }
+    generateQr();
     return () => {
       cancelled = true;
     };
-  }, [activePatient]);
+  }, [activePatient, isOffline, authToken, buildAuthHeaders]);
 
   const flushSyncQueue = useCallback(async () => {
     if (isOffline || syncQueue.length === 0 || !session) return;
@@ -946,24 +969,36 @@ export default function App() {
   }
 
   async function handleLogBreakGlass(patientImu: string, doctorName: string, reason: string) {
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    if (!isOffline && authToken) {
+      try {
+        const resp = await fetch('/api/access-grants/break-glass', {
+          method: 'POST',
+          headers: buildAuthHeaders(),
+          body: JSON.stringify({patientImu, motif: reason}),
+        });
+        if (resp.status === 401) {
+          resetSessionOnExpiry();
+          return;
+        }
+        if (resp.ok) {
+          const stateResp = await fetch('/api/state', {headers: buildAuthHeaders()});
+          if (stateResp.ok) {
+            const data = await stateResp.json();
+            if (Array.isArray(data.auditLogs)) setAuditLogs(data.auditLogs);
+          }
+          return;
+        }
+      } catch {
+        // fallback queued audit when temporarily unreachable
+      }
+    }
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu,
       acteurNom: doctorName,
       acteurRole: 'Médecin',
       mode: 'BRIS_DE_GLACE',
       motif: reason,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsGrantDoctorAccessAtomic({
-        uid: firebaseUser.uid,
-        doctorEmail: firebaseUser.email || session?.identifier || 'medecin@dmu.bj',
-        patientImu,
-        mode: 'BRIS_DE_GLACE',
-        motif: reason,
-        auditEvent: auditEv,
-      });
-      return;
-    }
     await pushOrQueue([auditItem]);
   }
 
@@ -1490,7 +1525,7 @@ export default function App() {
               aria-label="Établissement actif"
               value={establishment}
               onChange={(e) => setEstablishment(e.target.value)}
-              disabled={session?.role === 'patient'}
+              disabled={session?.role !== 'admin_national'}
               className="hidden md:block rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 disabled:opacity-70 focus:border-teal-600 focus:outline-none"
             >
               {ESTABLISHMENTS.map((est) => (
@@ -1539,6 +1574,7 @@ export default function App() {
                   labResults={labResults}
                   appointments={appointments}
                   auditLogs={auditLogs}
+                  authToken={authToken}
                   isOffline={isOffline}
                   onUpdatePatientProfile={handleUpdatePatientProfile}
                   onCreateOtp={handleCreateOtp}
@@ -1572,6 +1608,7 @@ export default function App() {
                   episodes={episodes}
                   patients={patients}
                   selectedEpisodeId={selectedEpisodeId}
+                  actorName={session?.displayName || 'Infirmier de garde'}
                   onSelectEpisode={setSelectedEpisodeId}
                   isOffline={isOffline}
                   onSaveVitals={handleSaveVitals}
@@ -1607,9 +1644,19 @@ export default function App() {
                 <LabWorkspace
                   labResults={labResults}
                   patients={patients}
-                  actorName={session?.displayName || 'Céline Houndéton'}
+                  actorName={session?.displayName || 'Laborantin'}
+                  authToken={authToken}
                   isOffline={isOffline}
                   onSubmitLabResult={handleSubmitLabResult}
+                  onRefreshState={async () => {
+                    if (!authToken) return;
+                    const r = await fetch('/api/state', {headers: buildAuthHeaders()});
+                    if (r.ok) {
+                      const d = await r.json();
+                      setLabResults(d.labResults || []);
+                      setAuditLogs(d.auditLogs || []);
+                    }
+                  }}
                 />
               )}
 
@@ -1638,6 +1685,7 @@ export default function App() {
                   episodes={episodes}
                   labResults={labResults}
                   auditLogs={auditLogs}
+                  authToken={authToken}
                   onUpsertStaff={handleUpsertStaff}
                 />
               )}

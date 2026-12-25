@@ -20,7 +20,9 @@ interface LandingPageProps {
   onResumeSession?: () => void;
 }
 
-const HERO_IMG = '/src/assets/images/hero_dmu_benin_clinic_1796917017124.jpg';
+import heroClinicImg from '../assets/images/hero_dmu_benin_clinic_1796917017124.jpg';
+
+const HERO_IMG = heroClinicImg;
 
 export function LandingPage({
   onOpenLogin,

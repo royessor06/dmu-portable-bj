@@ -70,7 +70,7 @@ export function TriageWorkspace({
   // Triage form
   const [priority, setPriority] = useState<EpisodePriority>('URGENCE_VITALE');
   const [motifArrivee, setMotifArrivee] = useState('');
-  const [triPar, setTriPar] = useState(actorName || 'Brice Kpadonou');
+  const [triPar] = useState(actorName || 'Agent d’accueil');
   const [couvertureVerifiee, setCouvertureVerifiee] = useState(true);
   const [dispatchedEpisodeId, setDispatchedEpisodeId] = useState<string | null>(null);
 
@@ -662,9 +662,9 @@ export function TriageWorkspace({
                       </label>
                       <input
                         type="text"
+                        readOnly
                         value={triPar}
-                        onChange={(e) => setTriPar(e.target.value)}
-                        className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs focus:border-teal-600 focus:outline-none"
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 focus:outline-none"
                       />
                     </div>
                   </div>

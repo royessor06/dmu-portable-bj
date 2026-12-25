@@ -201,7 +201,7 @@ export function DoctorWorkspace({
 
   async function handleSaveConsultationSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedEpisode || !patient || isValidatedConsultation) return;
+    if (!selectedEpisode || !patient || isValidatedConsultation || unlockedMode === 'LOCKED') return;
 
     const entry: ConsultationEntry = {
       id: `CONS-${Date.now().toString().slice(-6)}`,
@@ -499,11 +499,16 @@ export function DoctorWorkspace({
                           {patient.allergies.length > 0
                             ? patient.allergies.map((a) => a.substance).join(', ')
                             : 'Aucune'}
-                        </strong>{' '}
-                        · Pathologies :{' '}
-                        <strong>
-                          {patient.pathologies.map((p) => p.libelle).join(', ') || 'Aucune'}
                         </strong>
+                        {unlockedMode !== 'LOCKED' && (
+                          <>
+                            {' '}
+                            · Pathologies :{' '}
+                            <strong>
+                              {patient.pathologies.map((p) => p.libelle).join(', ') || 'Aucune'}
+                            </strong>
+                          </>
+                        )}
                       </p>
                     </div>
 
@@ -513,9 +518,9 @@ export function DoctorWorkspace({
                       </label>
                       <input
                         type="text"
+                        readOnly
                         value={medecinNom}
-                        onChange={(e) => setMedecinNom(e.target.value)}
-                        className="mt-1 rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-900 focus:border-teal-600 focus:outline-none"
+                        className="mt-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -951,11 +956,14 @@ export function DoctorWorkspace({
                   {!isValidatedConsultation && (
                     <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
                       <span className="text-xs text-slate-500">
-                        Une consultation validée devient permanente et met à jour la carte du patient.
+                        {unlockedMode === 'LOCKED'
+                          ? 'Déverrouillez d’abord le dossier via OTP patient ou bris de glace justifié.'
+                          : 'Une consultation validée devient permanente et met à jour la carte du patient.'}
                       </span>
                       <button
                         type="submit"
-                        className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
+                        disabled={unlockedMode === 'LOCKED'}
+                        className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
                         <CheckCircle2 className="h-4 w-4" />
                         Valider la consultation

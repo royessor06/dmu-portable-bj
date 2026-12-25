@@ -49,6 +49,7 @@ interface PatientWorkspaceProps {
   labResults: LabExamResult[];
   appointments: AppointmentRecord[];
   auditLogs: AuditEventRecord[];
+  authToken?: string | null;
   isOffline: boolean;
   onUpdatePatientProfile: (updated: PatientRecord, auditReason: string) => Promise<void>;
   onCreateOtp: (imu: string) => Promise<void>;
@@ -104,6 +105,7 @@ export function PatientWorkspace({
   labResults,
   appointments,
   auditLogs,
+  authToken,
   isOffline,
   onUpdatePatientProfile,
   onCreateOtp,
@@ -113,6 +115,79 @@ export function PatientWorkspace({
   const [tab, setTab] = useState<PatientTab>('accueil');
   const [imgFailed, setImgFailed] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [activeGrants, setActiveGrants] = useState<
+    Array<{id: string; doctorEmail: string; mode: string; motif: string; expiresAtMs: number}>
+  >([]);
+  const [docs, setDocs] = useState<
+    Array<{id: string; filename: string; mimeType: string; sizeBytes: number; uploadedAt: string}>
+  >([]);
+  const [notifs, setNotifs] = useState<
+    Array<{id: string; title: string; body: string; sentAt: string; readAt: string | null}>
+  >([]);
+
+  useEffect(() => {
+    if (!authToken || isOffline || tab !== 'acces') return;
+    let cancelled = false;
+    async function loadPrivacyData() {
+      const headers = {Authorization: `Bearer ${authToken}`};
+      try {
+        const [stateR, docsR, notifsR] = await Promise.all([
+          fetch('/api/state', {headers}),
+          fetch(`/api/documents?patientImu=${encodeURIComponent(patient?.imu || '')}`, {headers}),
+          fetch('/api/notifications', {headers}),
+        ]);
+        if (cancelled) return;
+        if (stateR.ok) {
+          const st = await stateR.json();
+          setActiveGrants(Array.isArray(st.accessGrants) ? st.accessGrants : []);
+        }
+        if (docsR.ok) {
+          const d = await docsR.json();
+          setDocs(Array.isArray(d.documents) ? d.documents : []);
+        }
+        if (notifsR.ok) {
+          const n = await notifsR.json();
+          setNotifs(Array.isArray(n.notifications) ? n.notifications : []);
+        }
+      } catch {
+        // ignore offline errors
+      }
+    }
+    loadPrivacyData();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, isOffline, tab, patient?.imu]);
+
+  async function handleRevokeGrant(grantId: string) {
+    if (!authToken) return;
+    const resp = await fetch('/api/access-grants/revoke', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({grantId}),
+    });
+    if (resp.ok) {
+      setActiveGrants((prev) => prev.filter((g) => g.id !== grantId));
+    }
+  }
+
+  async function handleDownloadDoc(docId: string, filename: string) {
+    if (!authToken) return;
+    const resp = await fetch(`/api/documents/${encodeURIComponent(docId)}/download`, {
+      headers: {Authorization: `Bearer ${authToken}`},
+    });
+    if (!resp.ok) return;
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
 
   // Editable administrative profile fields ONLY (medical history is strictly read-only)
   const [telephone, setTelephone] = useState(patient?.telephone || '');
@@ -915,51 +990,132 @@ export function PatientWorkspace({
           )}
 
           {tab === 'acces' && (
-            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900">
-                    Accès &amp; Historique de confidentialité
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Consultez à tout moment qui a ouvert votre dossier médical, dans quel établissement et pourquoi.
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700">
-                  <ShieldCheck className="h-4 w-4" />
-                  Journal protégé et complet
-                </span>
-              </div>
-
-              {patientAudits.length === 0 ? (
-                <p className="text-sm text-slate-500 py-4">Aucun accès enregistré.</p>
-              ) : (
-                <div className="divide-y divide-slate-100">
-                  {patientAudits.map((ev) => {
-                    const isBreakGlass = ev.mode === 'BRIS_DE_GLACE';
-                    return (
-                      <div key={ev.id} className="py-3.5 flex items-start gap-3">
-                        {isBreakGlass ? (
-                          <ShieldAlert className="h-4 w-4 text-red-600 mt-0.5 shrink-0" />
-                        ) : (
-                          <FileText className="h-4 w-4 text-teal-700 mt-0.5 shrink-0" />
-                        )}
-                        <div className="min-w-0">
-                          <p
-                            className={`text-xs leading-relaxed ${
-                              isBreakGlass
-                                ? 'font-semibold text-red-900'
-                                : 'text-slate-800'
-                            }`}
-                          >
-                            {formatAuditHumanMessage(ev)}
+            <div className="space-y-6">
+              {activeGrants.length > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-5 space-y-3">
+                  <div className="text-sm font-semibold text-amber-900">
+                    Autorisations médecin actuellement actives ({activeGrants.length})
+                  </div>
+                  <div className="space-y-2">
+                    {activeGrants.map((g) => (
+                      <div
+                        key={g.id}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-white px-3.5 py-2.5 text-xs"
+                      >
+                        <div>
+                          <p className="font-semibold text-slate-900">
+                            {g.doctorEmail} · {g.mode === 'BRIS_DE_GLACE' ? 'Urgence (Bris de glace)' : 'Consentement OTP'}
+                          </p>
+                          <p className="text-slate-500">
+                            Expire à {new Date(g.expiresAtMs).toLocaleTimeString('fr-FR', {hour: '2-digit', minute: '2-digit'})} — {g.motif}
                           </p>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeGrant(g.id)}
+                          className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 font-semibold text-red-800 hover:bg-red-100"
+                        >
+                          Révoquer
+                        </button>
                       </div>
-                    );
-                  })}
+                    ))}
+                  </div>
                 </div>
               )}
+
+              {notifs.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    <Bell className="h-4 w-4 text-teal-700" />
+                    Alertes et notifications récentes
+                  </div>
+                  <div className="divide-y divide-slate-100 text-xs">
+                    {notifs.slice(0, 8).map((n) => (
+                      <div key={n.id} className="py-2.5">
+                        <p className="font-semibold text-slate-900">{n.title}</p>
+                        <p className="text-slate-600 mt-0.5">{n.body}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {docs.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                    <FileText className="h-4 w-4 text-teal-700" />
+                    Pièces jointes médicales privées ({docs.length})
+                  </div>
+                  <div className="divide-y divide-slate-100 text-xs">
+                    {docs.map((d) => (
+                      <div key={d.id} className="py-2.5 flex items-center justify-between gap-3">
+                        <div>
+                          <p className="font-semibold text-slate-900">{d.filename}</p>
+                          <p className="text-slate-500">
+                            {Math.round(d.sizeBytes / 1024)} Ko ·{' '}
+                            {new Date(d.uploadedAt).toLocaleDateString('fr-FR')}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadDoc(d.id, d.filename)}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Télécharger
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-semibold text-slate-900">
+                      Accès &amp; Historique de confidentialité
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Consultez à tout moment qui a ouvert votre dossier médical, dans quel établissement et pourquoi.
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-700">
+                    <ShieldCheck className="h-4 w-4" />
+                    Journal protégé et complet
+                  </span>
+                </div>
+
+                {patientAudits.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-4">Aucun accès enregistré.</p>
+                ) : (
+                  <div className="divide-y divide-slate-100">
+                    {patientAudits.map((ev) => {
+                      const isBreakGlass = ev.mode === 'BRIS_DE_GLACE';
+                      return (
+                        <div key={ev.id} className="py-3.5 flex items-start gap-3">
+                          {isBreakGlass ? (
+                            <ShieldAlert className="h-4 w-4 text-red-600 mt-0.5 shrink-0" />
+                          ) : (
+                            <FileText className="h-4 w-4 text-teal-700 mt-0.5 shrink-0" />
+                          )}
+                          <div className="min-w-0">
+                            <p
+                              className={`text-xs leading-relaxed ${
+                                isBreakGlass
+                                  ? 'font-semibold text-red-900'
+                                  : 'text-slate-800'
+                              }`}
+                            >
+                              {formatAuditHumanMessage(ev)}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 

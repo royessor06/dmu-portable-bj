@@ -42,17 +42,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <div className="flex items-center gap-3 text-red-700">
               <AlertTriangle className="h-6 w-6 shrink-0" />
               <h1 className="font-display text-lg font-bold text-slate-900">
-                Incident de sécurité ou de synchronisation Firestore
+                Une erreur temporaire est survenue
               </h1>
             </div>
             <p className="text-sm text-slate-600">
-              {parsedError?.error || this.state.message}
+              {parsedError?.error || 'Impossible d’afficher cet écran pour le moment. Rechargez la page pour reprendre votre session.'}
             </p>
-            {parsedError?.path && (
-              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 font-mono text-xs text-slate-700">
-                Opération : {parsedError.operationType} · Chemin : {parsedError.path}
-              </div>
-            )}
             <button
               type="button"
               onClick={() => window.location.reload()}

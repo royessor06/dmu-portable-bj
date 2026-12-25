@@ -267,24 +267,35 @@ export function LoginPage({
     setLoadingGoogle(true);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      const resolution = await resolveGoogleAuthorization(cred.user);
-      if (!resolution.authorized) {
+      const idToken = await cred.user.getIdToken();
+      const resp = await fetch('/api/auth/firebase-session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.session) {
         await signOut(auth).catch(() => {});
-        setError(resolution.error);
+        setError(
+          data.error ||
+            'Votre compte Google n’est pas encore habilité. Demandez à l’administration d’enregistrer votre adresse e-mail.',
+        );
         return;
       }
-      const {authorization} = resolution;
+      const role = data.session.role as ActorRole;
       onAuthenticated(
         {
-          role: authorization.role,
-          displayName: authorization.nomComplet,
-          identifier: authorization.identifiant,
-          establishment: authorization.etablissement,
-          defaultStation: ROLE_TO_STATION[authorization.role],
+          role,
+          displayName: data.session.displayName,
+          identifier: data.session.identifier,
+          establishment: data.session.establishment,
+          defaultStation: ROLE_TO_STATION[role],
           authMode: 'firebase',
           uid: cred.user.uid,
         },
-        null,
+        idToken,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
