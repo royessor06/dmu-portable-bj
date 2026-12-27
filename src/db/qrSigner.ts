@@ -126,21 +126,23 @@ export async function signPatientQrOnServer(params: {
     dateNaissance: string;
     sexe: 'F' | 'M';
     groupeSanguin: string;
-    photoHash: string;
-    allergies: Array<{substance: string; codeCim10: string}>;
-    pathologies: Array<{libelle: string; codeCim10: string}>;
-    traitementsActifs: Array<{medicament: string; posologie: string; statut?: string}>;
-    contactsUrgence: Array<{nom: string; tel: string; lien: string}>;
-    couverture: {type: string; numero: string};
+    allergies: Array<{substance: string; severite?: string; codeCim10?: string}>;
+    contactsUrgence: Array<{nom: string; tel: string; lien?: string}>;
   };
 }) {
   const activeKey = await ensureActiveSigningKey();
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = nowSec + 365 * 24 * 3600;
   const p = params.patientRecord;
+  const primaryContact = p.contactsUrgence.find((c) => c.tel && c.tel.trim().length > 0);
+  const allergiesVitales = p.allergies
+    .filter((a) => a.substance && a.substance.trim().length > 0)
+    .map((a) =>
+      a.severite === 'Critique' ? `${a.substance.trim()} (Critique)` : a.substance.trim(),
+    );
 
   const payload = {
-    ver: '1.0' as const,
+    ver: '2.0' as const,
     typ: 'DMU-BENIN-URGENCE' as const,
     iss: 'DMU-PORTABLE-BENIN',
     iat: nowSec,
@@ -152,23 +154,23 @@ export async function signPatientQrOnServer(params: {
       date_naissance: p.dateNaissance,
       sexe: p.sexe,
       groupe_sanguin: p.groupeSanguin,
-      photo_ref: p.photoHash.slice(0, 16),
     },
     alertes: {
-      allergies: p.allergies.map((a) => `${a.substance} (${a.codeCim10})`),
-      pathologies: p.pathologies.map((m) => `${m.libelle} (${m.codeCim10})`),
-      traitements_actifs: p.traitementsActifs
-        .filter((t) => !t.statut || t.statut === 'En cours')
-        .map((t) => `${t.medicament} — ${t.posologie}`),
+      allergies: allergiesVitales,
     },
-    contacts_urgence: p.contactsUrgence,
-    couverture: {
-      type: p.couverture.type,
-      numero: p.couverture.numero,
-    },
+    contacts_urgence: primaryContact
+      ? [
+          {
+            nom: primaryContact.nom.trim(),
+            tel: primaryContact.tel.trim(),
+            lien: '',
+          },
+        ]
+      : [],
   };
 
   const wire = {
+    v: 2,
     s: payload.sub,
     i: payload.iat,
     e: payload.exp,
@@ -177,12 +179,8 @@ export async function signPatientQrOnServer(params: {
     d: payload.patient.date_naissance,
     x: payload.patient.sexe,
     g: payload.patient.groupe_sanguin,
-    h: payload.patient.photo_ref.slice(0, 8),
     a: payload.alertes.allergies,
-    m: payload.alertes.pathologies,
-    t: payload.alertes.traitements_actifs,
-    u: payload.contacts_urgence.slice(0, 2).map((c) => [c.nom, c.tel, c.lien]),
-    c: [payload.couverture.type, payload.couverture.numero],
+    u: primaryContact ? [[primaryContact.nom.trim(), primaryContact.tel.trim()]] : [],
   };
 
   const header = {alg: 'ES256', zip: 'DEF', kid: activeKey.kid};

@@ -1,5 +1,5 @@
-import {onAuthStateChanged, signOut, type User} from 'firebase/auth';
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {signOut} from 'firebase/auth';
+import {useCallback, useEffect, useMemo, useState} from 'react';
 import {
   Activity,
   ArrowLeft,
@@ -28,25 +28,13 @@ import {PatientWorkspace} from './components/PatientWorkspace';
 import {PharmacyWorkspace} from './components/PharmacyWorkspace';
 import {TriageWorkspace} from './components/TriageWorkspace';
 import {VerificationFhirWorkspace} from './components/VerificationFhirWorkspace';
-import {refreshServerPublicKeys, sha256HexClient, signPatientQr} from './lib/cryptoDmu';
 import {
-  ensureUserProfileAndSeed,
-  fsAppendAuditLog,
-  fsCloseConsultation,
-  fsCreateAppointment,
-  fsCreateEpisode,
-  fsCreateOtp,
-  fsCreatePatient,
-  fsDispensePharmacy,
-  fsFlushOfflineQueue,
-  fsGrantDoctorAccessAtomic,
-  fsRecordVitals,
-  fsRevokeOtp,
-  fsSaveLabResult,
-  fsUpdatePatient,
-  fsUpsertStaff,
-  subscribeMultiUserWorkspace,
-} from './lib/dmuFirestore';
+  clearCachedSignedQrs,
+  loadLastSignedQr,
+  refreshServerPublicKeys,
+  requestServerSignedQr,
+  sha256HexClient,
+} from './lib/cryptoDmu';
 import {auth} from './lib/firebase';
 import {
   clearLocalCache,
@@ -56,6 +44,7 @@ import {
   saveLocalCache,
   saveLocalOtps,
   saveSyncQueue,
+  setOfflineEncryptionSecret,
 } from './lib/offlineStore';
 import type {
   ActiveStation,
@@ -198,8 +187,8 @@ export default function App() {
   const [labResults, setLabResults] = useState<LabExamResult[]>([]);
   const [appointments, setAppointments] = useState<AppointmentRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditEventRecord[]>([]);
-  const [otps, setOtps] = useState<OtpConsent[]>(() => loadLocalOtps());
-  const [syncQueue, setSyncQueue] = useState<OfflineSyncItem[]>(() => loadSyncQueue());
+  const [otps, setOtps] = useState<OtpConsent[]>([]);
+  const [syncQueue, setSyncQueue] = useState<OfflineSyncItem[]>([]);
 
   const [selectedImu, setSelectedImu] = useState('IMU-BJ-2026-004819');
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
@@ -212,21 +201,7 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const seededUidRef = useRef<string | null>(null);
-
   const isOffline = simulatedOffline || browserOffline;
-  // Both password and Google Sign-In sessions now share the single PostgreSQL API (zero split-brain)
-  const isFirebaseActive = false;
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-    });
-    return unsub;
-  }, []);
 
   useEffect(() => {
     const onOnline = () => setBrowserOffline(false);
@@ -257,6 +232,9 @@ export default function App() {
     setAppointments([]);
     setAuditLogs([]);
     setOtps([]);
+    setSyncQueue([]);
+    setSignedQr(null);
+    clearCachedSignedQrs();
     clearLocalCache();
     setViewMode('login');
   }, []);
@@ -264,10 +242,14 @@ export default function App() {
   // Load role-filtered state from unified PostgreSQL backend for BOTH password and Google sessions
   useEffect(() => {
     if (!session || !authToken) return;
+    setOfflineEncryptionSecret(authToken);
     let cancelled = false;
     async function loadAuthedState() {
       setLoading(true);
-      const cached = loadLocalCache();
+      const cached = await loadLocalCache();
+      const cachedQueue = await loadSyncQueue();
+      const cachedOtps = await loadLocalOtps();
+      if (!cancelled && cachedQueue.length > 0) setSyncQueue(cachedQueue);
       if (cached && isOffline) {
         setPatients(cached.patients || []);
         setStaff(cached.staff || []);
@@ -275,7 +257,8 @@ export default function App() {
         setLabResults(cached.labResults || []);
         setAppointments(cached.appointments || []);
         setAuditLogs(cached.auditLogs || []);
-        if (cached.otps?.length) setOtps(cached.otps);
+        if (cachedOtps.length > 0) setOtps(cachedOtps);
+        else if (cached.otps?.length) setOtps(cached.otps);
         setLoading(false);
         return;
       }
@@ -344,70 +327,10 @@ export default function App() {
     refreshServerPublicKeys();
   }, [isOffline]);
 
-  // Legacy Firestore live listener disabled now that PostgreSQL is the single source of truth
-  useEffect(() => {
-    if (!isFirebaseActive || !session || !authReady || !firebaseUser) return;
-    let cancelled = false;
-    let unsubWorkspace: (() => void) | null = null;
-    const activeSession = session;
-
-    async function connectFirestore() {
-      if (!firebaseUser) return;
-      setLoading(true);
-      if (seededUidRef.current !== firebaseUser.uid) {
-        seededUidRef.current = firebaseUser.uid;
-        await ensureUserProfileAndSeed(
-          firebaseUser,
-          activeSession.role,
-          activeSession.establishment,
-          [],
-          [],
-          [],
-          [],
-          [],
-          [],
-        );
-      }
-      if (cancelled) return;
-      unsubWorkspace = subscribeMultiUserWorkspace(
-        activeSession.role,
-        activeSession.identifier,
-        activeSession.establishment,
-        {
-          onPatients: (list) => {
-            setPatients(list);
-            if (activeSession.role === 'patient') {
-              setSelectedImu(activeSession.identifier);
-            } else if (list[0]) {
-              setSelectedImu((prev) => (list.some((p) => p.imu === prev) ? prev : list[0].imu));
-            }
-            setLoading(false);
-          },
-          onStaff: (list) => setStaff(list),
-          onEpisodes: (list) => setEpisodes(list),
-          onLabResults: (list) => setLabResults(list),
-          onAppointments: (list) => setAppointments(list),
-          onOtps: (list) => setOtps(list),
-          onAudits: (list) => setAuditLogs(list),
-        },
-      );
-    }
-
-    connectFirestore().catch((err) => {
-      console.error('Firestore workspace connection error:', err);
-      setLoading(false);
-    });
-
-    return () => {
-      cancelled = true;
-      if (unsubWorkspace) unsubWorkspace();
-    };
-  }, [session?.authMode, session?.role, session?.identifier, session?.establishment, authReady, firebaseUser?.uid]);
-
-  // Persist local offline cache only while an authenticated session is active
+  // Persist encrypted offline cache only while an authenticated session is active
   useEffect(() => {
     if (!session || patients.length === 0) return;
-    saveLocalCache({
+    void saveLocalCache({
       patients,
       staff,
       episodes,
@@ -420,12 +343,12 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
-    saveSyncQueue(syncQueue);
+    void saveSyncQueue(syncQueue);
   }, [session, syncQueue]);
 
   useEffect(() => {
     if (!session) return;
-    saveLocalOtps(otps);
+    void saveLocalOtps(otps);
   }, [session, otps]);
 
   const activePatient = useMemo(
@@ -434,29 +357,22 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!activePatient) return;
-    let cancelled = false;
-    async function generateQr() {
-      if (!isOffline && authToken) {
-        try {
-          const resp = await fetch('/api/qr/sign', {
-            method: 'POST',
-            headers: buildAuthHeaders(),
-            body: JSON.stringify({patientImu: activePatient!.imu}),
-          });
-          if (resp.ok) {
-            const artifact = (await resp.json()) as SignedQrArtifact;
-            if (!cancelled) setSignedQr(artifact);
-            return;
-          }
-        } catch {
-          // fall back to local signing when offline
-        }
-      }
-      const localArtifact = await signPatientQr(activePatient!);
-      if (!cancelled) setSignedQr(localArtifact);
+    if (!activePatient) {
+      setSignedQr(null);
+      return;
     }
-    generateQr();
+    let cancelled = false;
+    async function loadOrSignQr() {
+      const imu = activePatient!.imu;
+      if (!isOffline && authToken) {
+        const artifact = await requestServerSignedQr(imu, buildAuthHeaders(), isOffline);
+        if (!cancelled) setSignedQr(artifact);
+        return;
+      }
+      const cached = loadLastSignedQr(imu);
+      if (!cancelled) setSignedQr(cached);
+    }
+    loadOrSignQr();
     return () => {
       cancelled = true;
     };
@@ -466,18 +382,6 @@ export default function App() {
     if (isOffline || syncQueue.length === 0 || !session) return;
     setSyncing(true);
     try {
-      if (isFirebaseActive && firebaseUser) {
-        const syncedIds = await fsFlushOfflineQueue(
-          firebaseUser.uid,
-          session.role,
-          establishment,
-          syncQueue,
-          episodes,
-        );
-        const syncedSet = new Set<string>(syncedIds);
-        setSyncQueue((prev) => prev.filter((item) => !syncedSet.has(item.id)));
-        return;
-      }
       if (!authToken) return;
       const resp = await fetch('/api/sync', {
         method: 'POST',
@@ -510,10 +414,6 @@ export default function App() {
     isOffline,
     syncQueue,
     session,
-    isFirebaseActive,
-    firebaseUser,
-    establishment,
-    episodes,
     authToken,
     buildAuthHeaders,
     resetSessionOnExpiry,
@@ -581,10 +481,6 @@ export default function App() {
       setSyncQueue((prev) => [...prev, ...items]);
       return;
     }
-    if (isFirebaseActive && firebaseUser && session) {
-      await fsFlushOfflineQueue(firebaseUser.uid, session.role, establishment, items, episodes);
-      return;
-    }
     if (!authToken) {
       setSyncQueue((prev) => [...prev, ...items]);
       return;
@@ -619,18 +515,13 @@ export default function App() {
 
   async function handleUpdatePatientProfile(updated: PatientRecord, auditReason: string) {
     setPatients((prev) => prev.map((p) => (p.imu === updated.imu ? updated : p)));
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: updated.imu,
       acteurNom: `${updated.prenom} ${updated.nom}`,
       acteurRole: 'Patient',
       mode: 'MISE_A_JOUR_QR',
       motif: auditReason,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser && session) {
-      await fsUpdatePatient(session.role, updated, establishment);
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-PAT-${Date.now()}`,
@@ -651,7 +542,7 @@ export default function App() {
         ? prev.map((p) => (p.imu === patientRecord.imu ? patientRecord : p))
         : [patientRecord, ...prev];
     });
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: patientRecord.imu,
       acteurNom: session?.displayName || 'Agent d’accueil',
       acteurRole: 'Agent d’accueil',
@@ -660,15 +551,6 @@ export default function App() {
         ? 'Pré-enregistrement administratif d’un nouveau patient'
         : 'Mise à jour des informations administratives',
     });
-    if (!isOffline && isFirebaseActive && firebaseUser && session) {
-      if (isNew) {
-        await fsCreatePatient(firebaseUser.uid, patientRecord, establishment);
-      } else {
-        await fsUpdatePatient(session.role, patientRecord, establishment);
-      }
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-PAT-${Date.now()}`,
@@ -684,10 +566,6 @@ export default function App() {
 
   async function handleCreateAppointment(rdv: AppointmentRecord) {
     setAppointments((prev) => [rdv, ...prev]);
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsCreateAppointment(firebaseUser.uid, rdv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-RDV-${Date.now()}`,
@@ -703,24 +581,6 @@ export default function App() {
   async function handleCreateOtp(patientImu: string) {
     const now = Date.now();
     const randomCode = String(Math.floor(100000 + Math.random() * 900000));
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      const prevActives = otps.filter(
-        (o) => o.patientImu === patientImu && !o.revoked && !o.used,
-      );
-      for (const old of prevActives) {
-        await fsRevokeOtp(old);
-      }
-      const newOtp: OtpConsent = {
-        patientImu,
-        code: randomCode,
-        createdAt: now,
-        expiresAt: now + 15 * 60 * 1000,
-        revoked: false,
-        used: false,
-      };
-      await fsCreateOtp(firebaseUser.uid, newOtp);
-      return;
-    }
 
     if (!isOffline && authToken) {
       try {
@@ -760,25 +620,16 @@ export default function App() {
   }
 
   async function handleRevokeOtp(patientImu: string) {
-    const targets = otps.filter((o) => o.patientImu === patientImu && !o.revoked && !o.used);
     setOtps((prev) => prev.map((o) => (o.patientImu === patientImu ? {...o, revoked: true} : o)));
 
     const pat = patients.find((p) => p.imu === patientImu);
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu,
       acteurNom: pat ? `${pat.prenom} ${pat.nom}` : patientImu,
       acteurRole: 'Patient',
       mode: 'REVOCATION_OTP',
       motif: 'Révocation manuelle du code d’autorisation par le patient',
     });
-
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      for (const t of targets) {
-        await fsRevokeOtp(t);
-      }
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
 
     if (!isOffline && authToken) {
       try {
@@ -799,41 +650,6 @@ export default function App() {
     code: string,
   ): Promise<{valid: boolean; error?: string}> {
     const trimmed = code.trim();
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      const now = Date.now();
-      const match = otps.find(
-        (o) =>
-          o.patientImu === patientImu &&
-          o.code === trimmed &&
-          !o.revoked &&
-          !o.used &&
-          o.expiresAt > now,
-      );
-      if (!match) {
-        return {
-          valid: false,
-          error: 'Code d’autorisation invalide, expiré ou annulé par le patient.',
-        };
-      }
-      const motif = 'Consultation du dossier autorisée par le patient (OTP)';
-      const {event: auditEv} = await appendAuditEvent({
-        patientImu,
-        acteurNom: session?.displayName || 'Médecin consultant',
-        acteurRole: 'Médecin',
-        mode: 'OTP',
-        motif,
-      });
-      await fsGrantDoctorAccessAtomic({
-        uid: firebaseUser.uid,
-        doctorEmail: firebaseUser.email || session?.identifier || 'medecin@dmu.bj',
-        patientImu,
-        mode: 'OTP',
-        motif,
-        auditEvent: auditEv,
-        consumedOtp: match,
-      });
-      return {valid: true};
-    }
 
     if (!isOffline && authToken) {
       try {
@@ -903,18 +719,13 @@ export default function App() {
   async function handleCreateEpisode(episode: CareEpisode, auditActor: string) {
     setEpisodes((prev) => [episode, ...prev]);
     setSelectedEpisodeId(episode.id);
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: episode.patientImu,
       acteurNom: auditActor,
       acteurRole: 'Agent d’accueil',
       mode: 'QR_OFFLINE',
       motif: `Accueil et orientation (${episode.priorite === 'URGENCE_VITALE' ? 'Urgence vitale' : 'Circuit standard'})`,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsCreateEpisode(firebaseUser.uid, episode);
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-EP-${Date.now()}`,
@@ -943,18 +754,13 @@ export default function App() {
           : ep,
       ),
     );
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: vitals.patientImu,
       acteurNom: vitals.infirmierNom,
       acteurRole: 'Infirmier',
       mode: 'QR_OFFLINE',
       motif: `Constantes vitales saisies (TA ${vitals.taSystolique}/${vitals.taDiastolique}, SpO₂ ${vitals.spo2}%)`,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsRecordVitals(vitals.episodeId, vitals, 'ATTENTE_MEDECIN');
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-VIT-${Date.now()}`,
@@ -1043,19 +849,13 @@ export default function App() {
       });
     }
 
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: updatedPatient.imu,
       acteurNom: consultation.medecinNom,
       acteurRole: 'Médecin',
       mode: 'MISE_A_JOUR_QR',
       motif: `Consultation médicale enregistrée (${consultation.diagnostic})`,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser && session) {
-      await fsCloseConsultation(firebaseUser.uid, consultation.episodeId, consultation);
-      await fsUpdatePatient(session.role, updatedPatient, establishment);
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-CONS-${Date.now()}`,
@@ -1079,18 +879,13 @@ export default function App() {
 
   async function handleSubmitLabResult(updatedLab: LabExamResult) {
     setLabResults((prev) => prev.map((l) => (l.id === updatedLab.id ? updatedLab : l)));
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: updatedLab.patientImu,
       acteurNom: updatedLab.laborantinNom || 'Laboratoire',
       acteurRole: 'Laborantin',
       mode: 'RESULTAT_LABO',
       motif: `Résultat déposé pour l’examen : ${updatedLab.examen}`,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsSaveLabResult(firebaseUser.uid, updatedLab);
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-LAB-${Date.now()}`,
@@ -1117,18 +912,13 @@ export default function App() {
           : e,
       ),
     );
-    const {event: auditEv, syncItem: auditItem} = await appendAuditEvent({
+    const {syncItem: auditItem} = await appendAuditEvent({
       patientImu: ep.patientImu,
       acteurNom: delivrance.pharmacienNom || 'Pharmacien',
       acteurRole: 'Pharmacien',
       mode: 'DELIVRANCE_PHARMACIE',
       motif: `Délivrance de l’ordonnance confirmée (${delivrance.officine})`,
     });
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsDispensePharmacy(ep, delivrance);
-      await fsAppendAuditLog(firebaseUser.uid, auditEv);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-PHARM-${Date.now()}`,
@@ -1149,10 +939,6 @@ export default function App() {
         ? prev.map((s) => (s.identifiant === staffMember.identifiant ? staffMember : s))
         : [staffMember, ...prev];
     });
-    if (!isOffline && isFirebaseActive && firebaseUser) {
-      await fsUpsertStaff(firebaseUser.uid, staffMember);
-      return;
-    }
     await pushOrQueue([
       {
         id: `SYNC-STF-${Date.now()}`,
@@ -1234,7 +1020,6 @@ export default function App() {
         // ignore
       }
     }
-    seededUidRef.current = null;
     setAuthToken(null);
     setSession(null);
     setStationHistory([]);
@@ -1246,6 +1031,8 @@ export default function App() {
     setAuditLogs([]);
     setOtps([]);
     setSyncQueue([]);
+    setSignedQr(null);
+    clearCachedSignedQrs();
     clearLocalCache();
     navigateView('landing');
   }
@@ -1321,7 +1108,7 @@ export default function App() {
           </div>
         </header>
         <main className="mx-auto max-w-[1280px] p-6 sm:p-8">
-          <VerificationFhirWorkspace patients={patients} />
+          <VerificationFhirWorkspace patients={patients} authToken={authToken} isOffline={isOffline} />
         </main>
       </div>
     );
@@ -1588,6 +1375,7 @@ export default function App() {
                   appointments={appointments}
                   establishment={establishment}
                   actorName={session?.displayName || 'Agent d’accueil'}
+                  authToken={authToken}
                   isOffline={isOffline}
                   onCreateEpisode={handleCreateEpisode}
                   onRegisterPatient={handleRegisterPatient}
@@ -1691,7 +1479,7 @@ export default function App() {
               )}
 
               {station === 'verify' && (
-                <VerificationFhirWorkspace patients={patients} />
+                <VerificationFhirWorkspace patients={patients} authToken={authToken} isOffline={isOffline} />
               )}
             </>
           )}

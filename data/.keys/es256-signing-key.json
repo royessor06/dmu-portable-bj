@@ -1,0 +1,16 @@
+{
+  "kid": "bj-dmu-555a8c0d13",
+  "publicJwk": {
+    "kty": "EC",
+    "x": "B362FscE_K_fWmaIXNkUjNYYkKs5zHzgis0tFro0Kn8",
+    "y": "NhD-Nh-zJQqdVDR14EfYKy3bhkPn3ctg9FpDKbI1urA",
+    "crv": "P-256"
+  },
+  "privateJwk": {
+    "kty": "EC",
+    "x": "B362FscE_K_fWmaIXNkUjNYYkKs5zHzgis0tFro0Kn8",
+    "y": "NhD-Nh-zJQqdVDR14EfYKy3bhkPn3ctg9FpDKbI1urA",
+    "crv": "P-256",
+    "d": "6yPnAMlGzGdNM-FUCbWGEfcTbeHhmt0re4vF_ce87IQ"
+  }
+}

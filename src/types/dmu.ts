@@ -105,7 +105,7 @@ export interface AccessGrantRecord {
 }
 
 export interface QrPayload {
-  ver: '1.0';
+  ver: '2.0' | '1.0';
   typ: 'DMU-BENIN-URGENCE';
   iss: string;
   iat: number;
@@ -117,15 +117,15 @@ export interface QrPayload {
     date_naissance: string;
     sexe: 'F' | 'M';
     groupe_sanguin: BloodGroup;
-    photo_ref: string;
+    photo_ref?: string;
   };
   alertes: {
     allergies: string[];
-    pathologies: string[];
-    traitements_actifs: string[];
+    pathologies?: string[];
+    traitements_actifs?: string[];
   };
   contacts_urgence: EmergencyContact[];
-  couverture: {
+  couverture?: {
     type: string;
     numero: string;
   };

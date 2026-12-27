@@ -10,6 +10,7 @@ import {
   claimNationalAdmin,
   createPatientOtp,
   DmuRepoError,
+  generateAccountInvitation,
   getBootstrapStatus,
   getFilteredState,
   loginWithPassword,
@@ -200,7 +201,10 @@ async function startServer() {
     }
     try {
       const result = await claimNationalAdmin(
-        req.body?.motDePasse,
+        {
+          motDePasse: req.body?.motDePasse,
+          setupCode: req.body?.setupCode,
+        },
         ip,
         req.headers['user-agent'],
       );
@@ -224,9 +228,27 @@ async function startServer() {
     }
   });
 
+  app.post('/api/invitations', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const ctx = req.authCtx!;
+    if (!checkRateLimit(`invite:${ctx.identifiant}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({error: 'Trop de codes générés. Patientez quelques minutes.'});
+      return;
+    }
+    try {
+      const result = await generateAccountInvitation(ctx, {
+        identifiant: String(req.body?.identifiant || ''),
+        ttlHours: req.body?.ttlHours,
+        ipAddress: req.ip || undefined,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+
   app.post('/api/auth/activate', async (req, res) => {
     const ip = req.ip || 'local';
-    const {identifiant, dateNaissance, etablissement, motDePasse} = req.body || {};
+    const {identifiant, codeInvitation, dateNaissance, etablissement, motDePasse} = req.body || {};
     const q = String(identifiant || '').trim().toUpperCase();
     if (!checkRateLimit(`activate:${ip}:${q}`, 10, 5 * 60 * 1000)) {
       res.status(429).json({error: 'Trop de tentatives d’activation. Réessayez plus tard.'});
@@ -235,9 +257,11 @@ async function startServer() {
     try {
       const result = await activatePreregisteredAccount({
         identifiant: q,
+        codeInvitation: String(codeInvitation || ''),
         dateNaissance,
         etablissement,
         motDePasse,
+        ipAddress: ip,
       });
       res.json(result);
     } catch (err) {

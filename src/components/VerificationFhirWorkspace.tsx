@@ -13,7 +13,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import {
-  signPatientQr,
+  requestServerSignedQr,
   verifyQrOffline,
   type OfflineVerificationResult,
 } from '../lib/cryptoDmu';
@@ -23,10 +23,15 @@ interface VerificationFhirWorkspaceProps {
   patients: PatientRecord[];
   episodes?: CareEpisode[];
   auditLogs?: AuditEventRecord[];
+  authToken?: string | null;
   isOffline?: boolean;
 }
 
-export function VerificationFhirWorkspace({patients}: VerificationFhirWorkspaceProps) {
+export function VerificationFhirWorkspace({
+  patients,
+  authToken,
+  isOffline = false,
+}: VerificationFhirWorkspaceProps) {
   const [verifyResult, setVerifyResult] = useState<OfflineVerificationResult | null>(null);
   const [testedPatientName, setTestedPatientName] = useState<string | null>(null);
 
@@ -126,7 +131,21 @@ export function VerificationFhirWorkspace({patients}: VerificationFhirWorkspaceP
 
   async function handleVerifyPatientCard(p: PatientRecord, tamper = false) {
     stopCamera();
-    const signed = await signPatientQr(p);
+    const headers: Record<string, string> = {'Content-Type': 'application/json'};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const signed = await requestServerSignedQr(p.imu, headers, isOffline);
+    if (!signed) {
+      setTestedPatientName(`${p.prenom} ${p.nom}`);
+      setVerifyResult({
+        validSignature: false,
+        expired: false,
+        reason:
+          'Aucune carte signée par le serveur n’est disponible pour ce patient (connexion requise pour émettre la carte officielle).',
+        rawByteSize: 0,
+        verifiedOfflineAt: new Date().toISOString(),
+      });
+      return;
+    }
     let token = signed.qrString;
     if (tamper) {
       const raw = token.slice(5);
@@ -375,7 +394,7 @@ export function VerificationFhirWorkspace({patients}: VerificationFhirWorkspaceP
                     <div className="rounded-lg border border-red-200 bg-red-50/70 p-4">
                       <div className="flex items-center gap-1.5 text-xs font-semibold text-red-900">
                         <AlertTriangle className="h-3.5 w-3.5 text-red-700" />
-                        Allergies signalées
+                        Allergies vitales signalées
                       </div>
                       <p className="mt-1.5 font-semibold text-red-800">
                         {verifyResult.payload.alertes.allergies.length > 0
@@ -386,29 +405,7 @@ export function VerificationFhirWorkspace({patients}: VerificationFhirWorkspaceP
 
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
                       <span className="block text-xs font-semibold text-slate-700">
-                        Pathologies chroniques
-                      </span>
-                      <p className="mt-1.5 font-medium text-slate-900">
-                        {verifyResult.payload.alertes.pathologies.length > 0
-                          ? verifyResult.payload.alertes.pathologies.join(', ')
-                          : 'Aucune'}
-                      </p>
-                    </div>
-
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                      <span className="block text-xs font-semibold text-slate-700">
-                        Traitements actifs
-                      </span>
-                      <p className="mt-1.5 text-slate-800">
-                        {verifyResult.payload.alertes.traitements_actifs.length > 0
-                          ? verifyResult.payload.alertes.traitements_actifs.join(', ')
-                          : 'Aucun traitement enregistré'}
-                      </p>
-                    </div>
-
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                      <span className="block text-xs font-semibold text-slate-700">
-                        Personne à prévenir &amp; Couverture
+                        Contact d’urgence principal
                       </span>
                       <p className="mt-1.5 text-slate-800">
                         {verifyResult.payload.contacts_urgence[0]
@@ -416,11 +413,13 @@ export function VerificationFhirWorkspace({patients}: VerificationFhirWorkspaceP
                           : 'Non renseigné'}
                       </p>
                       <p className="mt-1 text-xs text-slate-500">
-                        Couverture : {verifyResult.payload.couverture.type}{' '}
-                        {verifyResult.payload.couverture.numero}
+                        Sexe : {verifyResult.payload.patient.sexe === 'F' ? 'Féminin' : 'Masculin'}
                       </p>
                     </div>
                   </div>
+                  <p className="text-xs text-slate-500 border-t border-slate-100 pt-3">
+                    Contenu limité aux données vitales d’urgence (les pathologies, traitements et informations administratives restent protégés dans le dossier médical).
+                  </p>
                 </div>
               )}
             </div>

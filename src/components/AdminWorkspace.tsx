@@ -195,6 +195,50 @@ export function AdminWorkspace({
   const [numeroOrdre, setNumeroOrdre] = useState('');
   const [email, setEmail] = useState('');
   const [createdBanner, setCreatedBanner] = useState<string | null>(null);
+  const [inviteIdentifiant, setInviteIdentifiant] = useState('');
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [issuedInvite, setIssuedInvite] = useState<{
+    identifiant: string;
+    targetKind: 'patient' | 'staff';
+    code: string;
+    expiresAt: string;
+  } | null>(null);
+
+  async function handleGenerateInvitation(targetIdentifiant: string) {
+    if (!authToken) return;
+    const cleaned = targetIdentifiant.trim().toUpperCase();
+    if (!cleaned) return;
+    setGeneratingInvite(true);
+    setInviteError(null);
+    setIssuedInvite(null);
+    try {
+      const resp = await fetch('/api/invitations', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({identifiant: cleaned, ttlHours: 48}),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.invitation) {
+        setInviteError(data.error || 'Impossible de générer le code d’invitation.');
+        return;
+      }
+      setIssuedInvite({
+        identifiant: data.invitation.identifiant,
+        targetKind: data.invitation.targetKind,
+        code: data.invitation.code,
+        expiresAt: data.invitation.expiresAt,
+      });
+      setInviteIdentifiant('');
+    } catch {
+      setInviteError('Serveur inaccessible lors de la génération du code.');
+    } finally {
+      setGeneratingInvite(false);
+    }
+  }
 
   async function handleCreateStaff(e: React.FormEvent) {
     e.preventDefault();
@@ -436,64 +480,133 @@ export function AdminWorkspace({
             </button>
           </form>
 
-          {/* Right: Staff Table */}
-          <div className="xl:col-span-7 rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-            <h2 className="text-base font-semibold text-slate-900">
-              Comptes professionnels enregistrés
-            </h2>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 text-slate-500">
-                    <th className="py-2 pr-3">Matricule</th>
-                    <th className="py-2 pr-3">Professionnel</th>
-                    <th className="py-2 pr-3">Rôle &amp; Service</th>
-                    <th className="py-2 pr-3">Statut</th>
-                    <th className="py-2 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {visibleStaff.map((s) => (
-                    <tr key={s.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 pr-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
-                        {s.identifiant}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <div className="font-semibold text-slate-900">{s.nomComplet}</div>
-                        <div className="text-slate-500">{s.etablissement}</div>
-                        {s.email && (
-                          <div className="font-mono text-[11px] text-teal-700">{s.email}</div>
-                        )}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <div className="font-medium text-slate-800">{ROLE_LABELS[s.role]}</div>
-                        <div className="text-slate-500">{s.service}</div>
-                      </td>
-                      <td className="py-2.5 pr-3 whitespace-nowrap">
-                        <div
-                          className={`font-semibold ${
-                            s.actif ? 'text-teal-700' : 'text-red-700'
-                          }`}
-                        >
-                          {s.actif ? 'Habilité' : 'Suspendu'}
-                        </div>
-                        <div className="text-[11px] text-slate-500">
-                          {s.compteActive ? 'Activé' : 'À activer'}
-                        </div>
-                      </td>
-                      <td className="py-2.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => toggleStaffActive(s)}
-                          className="rounded-md border border-slate-200 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
-                        >
-                          {s.actif ? 'Suspendre' : 'Réactiver'}
-                        </button>
-                      </td>
+          {/* Right: Invitations + Staff Table */}
+          <div className="xl:col-span-7 space-y-6">
+            {authToken && (
+              <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-3">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900">
+                    Codes d’invitation à usage unique (personnel et patients)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Requis pour activer tout compte pré-enregistré. Stocké haché côté serveur, valable 48 h, usage unique.
+                  </p>
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleGenerateInvitation(inviteIdentifiant);
+                  }}
+                  className="flex flex-col sm:flex-row gap-2.5"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={inviteIdentifiant}
+                    onChange={(e) => setInviteIdentifiant(e.target.value)}
+                    placeholder="Matricule ou Numéro DMU (ex : IMU-BJ-... ou MED-...)"
+                    className="flex-1 rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs focus:border-teal-600 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={generatingInvite}
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {generatingInvite ? 'Génération...' : 'Générer un code'}
+                  </button>
+                </form>
+                {inviteError && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                    {inviteError}
+                  </div>
+                )}
+                {issuedInvite && (
+                  <div className="rounded-lg border border-teal-200 bg-teal-50 p-3.5 text-xs text-teal-950 space-y-1">
+                    <p className="font-semibold">
+                      Code d’invitation unique généré pour{' '}
+                      <span className="font-mono">{issuedInvite.identifiant}</span> (
+                      {issuedInvite.targetKind === 'patient' ? 'Patient' : 'Personnel'}) :
+                    </p>
+                    <p className="font-mono text-base font-bold tracking-widest text-slate-900 select-all">
+                      {issuedInvite.code}
+                    </p>
+                    <p className="text-[11px] text-teal-800">
+                      À remettre directement au titulaire (affiché une seule fois). Expire le{' '}
+                      {new Date(issuedInvite.expiresAt).toLocaleString('fr-FR')}.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+              <h2 className="text-base font-semibold text-slate-900">
+                Comptes professionnels enregistrés
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-2 pr-3">Matricule</th>
+                      <th className="py-2 pr-3">Professionnel</th>
+                      <th className="py-2 pr-3">Rôle &amp; Service</th>
+                      <th className="py-2 pr-3">Statut</th>
+                      <th className="py-2 text-right">Action</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {visibleStaff.map((s) => (
+                      <tr key={s.id} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 pr-3 font-mono font-semibold text-slate-900 whitespace-nowrap">
+                          {s.identifiant}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <div className="font-semibold text-slate-900">{s.nomComplet}</div>
+                          <div className="text-slate-500">{s.etablissement}</div>
+                          {s.email && (
+                            <div className="font-mono text-[11px] text-teal-700">{s.email}</div>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <div className="font-medium text-slate-800">{ROLE_LABELS[s.role]}</div>
+                          <div className="text-slate-500">{s.service}</div>
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <div
+                            className={`font-semibold ${
+                              s.actif ? 'text-teal-700' : 'text-red-700'
+                            }`}
+                          >
+                            {s.actif ? 'Habilité' : 'Suspendu'}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {s.compteActive ? 'Activé' : 'À activer'}
+                          </div>
+                        </td>
+                        <td className="py-2.5 text-right whitespace-nowrap space-x-1.5">
+                          {authToken && s.actif && !s.compteActive && (
+                            <button
+                              type="button"
+                              disabled={generatingInvite}
+                              onClick={() => handleGenerateInvitation(s.identifiant)}
+                              className="rounded-md border border-teal-200 bg-teal-50 px-2.5 py-1 font-medium text-teal-800 hover:bg-teal-100"
+                            >
+                              Inviter
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleStaffActive(s)}
+                            className="rounded-md border border-slate-200 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
+                          >
+                            {s.actif ? 'Suspendre' : 'Réactiver'}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         </div>

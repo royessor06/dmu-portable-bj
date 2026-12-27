@@ -30,7 +30,9 @@ import {
   vitalSigns,
 } from './schema.ts';
 
-export const BOOTSTRAP_NATIONAL_ADMIN_EMAIL = 'savyroyessor@gmail.com';
+export function getBootstrapNationalAdminEmail(): string {
+  return (process.env['DMU_BOOTSTRAP_NATIONAL_ADMIN_EMAIL'] || '').trim().toLowerCase();
+}
 
 const PILOT_ESTABLISHMENTS = [
   {
@@ -243,10 +245,12 @@ export async function runIdempotentSeed(): Promise<void> {
       .where(eq(userAssignments.matricule, matricule))
       .limit(1);
 
+    const bootstrapAdminEmail = getBootstrapNationalAdminEmail();
+
     if (existingAssign) {
       userByName.set(String(s.nomComplet || ''), existingAssign.userId);
-      // Ensure bootstrap admin email is linked to ADM-NAT-01 if not already assigned
-      if (matricule === 'ADM-NAT-01') {
+      // Ensure bootstrap admin email is linked to ADM-NAT-01 if configured via env and not already assigned
+      if (matricule === 'ADM-NAT-01' && bootstrapAdminEmail) {
         const [u] = await db
           .select({email: users.email})
           .from(users)
@@ -255,7 +259,7 @@ export async function runIdempotentSeed(): Promise<void> {
         if (u && !u.email) {
           await db
             .update(users)
-            .set({email: BOOTSTRAP_NATIONAL_ADMIN_EMAIL})
+            .set({email: bootstrapAdminEmail})
             .where(eq(users.id, existingAssign.userId));
         }
       }
@@ -270,7 +274,7 @@ export async function runIdempotentSeed(): Promise<void> {
     const [createdUser] = await db
       .insert(users)
       .values({
-        email: matricule === 'ADM-NAT-01' ? BOOTSTRAP_NATIONAL_ADMIN_EMAIL : null,
+        email: matricule === 'ADM-NAT-01' && bootstrapAdminEmail ? bootstrapAdminEmail : null,
         displayName: String(s.nomComplet || matricule),
         passwordHash: validHash,
         accountActivated: Boolean(s.compteActive && validHash),
@@ -294,37 +298,40 @@ export async function runIdempotentSeed(): Promise<void> {
     userByName.set(String(s.nomComplet || ''), createdUser.id);
   }
 
-  // Ensure bootstrap national admin email always has an active admin_national assignment
-  const [adminUserByEmail] = await db
-    .select({id: users.id})
-    .from(users)
-    .where(eq(users.email, BOOTSTRAP_NATIONAL_ADMIN_EMAIL))
-    .limit(1);
-  if (!adminUserByEmail) {
-    const pdsnId =
-      estMap.get('Ministère de la Santé (PDSN)') ||
-      (await ensureEstablishmentByName('Ministère de la Santé (PDSN)'));
-    const svcId = await ensureService(pdsnId, 'Supervision Nationale', 'ADMIN');
-    const [createdAdmin] = await db
-      .insert(users)
-      .values({
-        email: BOOTSTRAP_NATIONAL_ADMIN_EMAIL,
-        displayName: 'Coordination Nationale DMU',
-        accountActivated: true,
-        status: 'ACTIVE',
-      })
-      .returning({id: users.id});
-    await db
-      .insert(userAssignments)
-      .values({
-        userId: createdAdmin.id,
-        role: 'admin_national',
-        establishmentId: pdsnId,
-        serviceId: svcId,
-        matricule: 'ADM-NAT-01',
-        actif: true,
-      })
-      .onConflictDoNothing({target: userAssignments.matricule});
+  // Ensure bootstrap national admin email (when configured via env) has an active admin_national assignment
+  const bootstrapAdminEmail = getBootstrapNationalAdminEmail();
+  if (bootstrapAdminEmail) {
+    const [adminUserByEmail] = await db
+      .select({id: users.id})
+      .from(users)
+      .where(eq(users.email, bootstrapAdminEmail))
+      .limit(1);
+    if (!adminUserByEmail) {
+      const pdsnId =
+        estMap.get('Ministère de la Santé (PDSN)') ||
+        (await ensureEstablishmentByName('Ministère de la Santé (PDSN)'));
+      const svcId = await ensureService(pdsnId, 'Supervision Nationale', 'ADMIN');
+      const [createdAdmin] = await db
+        .insert(users)
+        .values({
+          email: bootstrapAdminEmail,
+          displayName: 'Coordination Nationale DMU',
+          accountActivated: true,
+          status: 'ACTIVE',
+        })
+        .returning({id: users.id});
+      await db
+        .insert(userAssignments)
+        .values({
+          userId: createdAdmin.id,
+          role: 'admin_national',
+          establishmentId: pdsnId,
+          serviceId: svcId,
+          matricule: 'ADM-NAT-01',
+          actif: true,
+        })
+        .onConflictDoNothing({target: userAssignments.matricule});
+    }
   }
 
   // 5. Import patients & normalized Module 2/3 tables idempotently

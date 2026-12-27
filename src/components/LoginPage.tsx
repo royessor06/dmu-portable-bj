@@ -10,7 +10,6 @@ import {
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
-import {resolveGoogleAuthorization} from '../lib/dmuFirestore';
 import {auth, googleProvider} from '../lib/firebase';
 import type {ActiveStation, ActorRole} from '../types/dmu';
 
@@ -24,19 +23,10 @@ export interface AuthSession {
   uid?: string;
 }
 
-interface DirectoryEntry {
-  kind: 'patient' | 'staff';
-  identifiant: string;
-  roleLabel: string;
-  etablissement?: string;
-  compteActive: boolean;
-}
-
 interface BootstrapStatus {
   envAdminConfigured: boolean;
   adminClaimed: boolean;
   needsFirstRunAdminSetup: boolean;
-  directory: DirectoryEntry[];
 }
 
 interface LoginPageProps {
@@ -68,15 +58,11 @@ export function LoginPage({
   const [mode, setMode] = useState<'login' | 'activate'>('login');
   const [identifiant, setIdentifiant] = useState('');
   const [password, setPassword] = useState('');
+  const [codeInvitation, setCodeInvitation] = useState('');
   const [dateNaissance, setDateNaissance] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [establishment, setEstablishment] = useState(establishments[0]);
-
-  // First-run National Admin inline setup (when DMU_ADMIN_PASSCODE env var is not set)
-  const [adminPassword, setAdminPassword] = useState('');
-  const [adminConfirm, setAdminConfirm] = useState('');
-  const [claimingAdmin, setClaimingAdmin] = useState(false);
 
   const [bootstrap, setBootstrap] = useState<BootstrapStatus | null>(null);
   const [checking, setChecking] = useState(false);
@@ -102,51 +88,6 @@ export function LoginPage({
   }, [fetchBootstrapStatus]);
 
   const isPatientIdentifier = identifiant.trim().toUpperCase().startsWith('IMU-');
-
-  async function handleFirstRunAdminClaim(e: React.FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setSuccessMsg(null);
-    if (adminPassword.length < 8) {
-      setError('Le mot de passe Administrateur National doit contenir au moins 8 caractères.');
-      return;
-    }
-    if (adminPassword !== adminConfirm) {
-      setError('Les deux mots de passe administrateur ne correspondent pas.');
-      return;
-    }
-    setClaimingAdmin(true);
-    try {
-      const resp = await fetch('/api/auth/admin-claim', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({motDePasse: adminPassword}),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        setError(data.error || 'Configuration initiale impossible.');
-        return;
-      }
-      setAdminPassword('');
-      setAdminConfirm('');
-      const role = data.session.role as ActorRole;
-      onAuthenticated(
-        {
-          role,
-          displayName: data.session.displayName,
-          identifier: data.session.identifier,
-          establishment: data.session.establishment,
-          defaultStation: ROLE_TO_STATION[role],
-          authMode: 'preregistered',
-        },
-        data.token,
-      );
-    } catch {
-      setError('Serveur inaccessible. Vérifiez votre connexion réseau.');
-    } finally {
-      setClaimingAdmin(false);
-    }
-  }
 
   async function handleLoginSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -207,6 +148,10 @@ export function LoginPage({
       setError('Veuillez saisir votre identifiant pré-enregistré.');
       return;
     }
+    if (!codeInvitation.trim()) {
+      setError('Veuillez saisir le code d’invitation à usage unique remis par votre administrateur.');
+      return;
+    }
     if (isPatientIdentifier && !dateNaissance) {
       setError('Veuillez saisir votre date de naissance pour confirmer votre identité.');
       return;
@@ -231,6 +176,7 @@ export function LoginPage({
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           identifiant: identifiant.trim(),
+          codeInvitation: codeInvitation.trim(),
           dateNaissance: dateNaissance.trim(),
           etablissement: establishment,
           motDePasse: newPassword,
@@ -243,6 +189,7 @@ export function LoginPage({
       }
       setNewPassword('');
       setConfirmPassword('');
+      setCodeInvitation('');
       setDateNaissance('');
       setPassword('');
       setSuccessMsg(
@@ -309,19 +256,6 @@ export function LoginPage({
     }
   }
 
-  function prefillDirectoryEntry(entry: DirectoryEntry) {
-    setError(null);
-    setSuccessMsg(null);
-    setIdentifiant(entry.identifiant);
-    setPassword('');
-    setNewPassword('');
-    setConfirmPassword('');
-    if (entry.etablissement && establishments.includes(entry.etablissement)) {
-      setEstablishment(entry.etablissement);
-    }
-    setMode(entry.compteActive ? 'login' : 'activate');
-  }
-
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white">
@@ -374,11 +308,11 @@ export function LoginPage({
               <div className="space-y-2.5 border-t border-white/15 pt-4 text-xs text-slate-300">
                 <div className="flex items-center gap-2.5">
                   <UserCheck className="h-4 w-4 text-teal-400 shrink-0" />
-                  <span>Patients : activent leur accès avec leur numéro DMU et date de naissance</span>
+                  <span>Patients : activent leur accès avec leur numéro DMU, code d’invitation et date de naissance</span>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <ShieldCheck className="h-4 w-4 text-teal-400 shrink-0" />
-                  <span>Soignants : habilités par leur établissement avec rôle verrouillé</span>
+                  <span>Soignants : activent leur accès avec leur matricule et le code d’invitation remis par l’administration</span>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <Lock className="h-4 w-4 text-teal-400 shrink-0" />
@@ -386,108 +320,23 @@ export function LoginPage({
                 </div>
               </div>
             </div>
-
-            {/* Non-PII Pre-registered Identifiers (only pre-fills identifier, never bypasses password) */}
-            {bootstrap && bootstrap.directory.length > 0 && (
-              <div className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    Identifiants pré-enregistrés
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Cliquez sur un identifiant pour le pré-remplir, puis activez votre mot de passe personnel ou connectez-vous.
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  {bootstrap.directory.map((entry) => (
-                    <button
-                      key={entry.identifiant}
-                      type="button"
-                      onClick={() => prefillDirectoryEntry(entry)}
-                      className="w-full flex items-center justify-between rounded-lg border border-slate-200 px-3 py-2 text-left text-xs hover:border-teal-600 hover:bg-teal-50/50 transition-colors"
-                    >
-                      <div className="min-w-0 truncate">
-                        <span className="font-mono font-semibold text-slate-900">
-                          {entry.identifiant}
-                        </span>
-                        <span className="ml-2 text-slate-500">{entry.roleLabel}</span>
-                      </div>
-                      <span
-                        className={`shrink-0 ml-2 font-medium ${
-                          entry.compteActive ? 'text-teal-700' : 'text-amber-700'
-                        }`}
-                      >
-                        {entry.compteActive ? 'Actif' : 'À activer'}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
-          {/* Right: First-run National Admin Setup (if unclaimed) + Login / Activate */}
+          {/* Right: Login / Activate */}
           <div className="lg:col-span-7 space-y-6">
-            {bootstrap?.needsFirstRunAdminSetup && (
-              <form
-                onSubmit={handleFirstRunAdminClaim}
-                className="rounded-2xl border-2 border-teal-600 bg-teal-50/60 p-6 space-y-4"
-              >
-                <div className="flex items-start gap-3">
-                  <ShieldAlert className="h-5 w-5 text-teal-800 shrink-0 mt-0.5" />
-                  <div>
-                    <h2 className="text-sm font-bold text-slate-900">
-                      Initialisation unique — Administrateur National (ADM-NAT-01)
-                    </h2>
-                    <p className="text-xs text-slate-700 mt-0.5">
-                      Aucun mot de passe administrateur n’est encore configuré. Définissez le mot de passe principal pour prendre en main l’administration nationale. Cette étape est verrouillée après validation.
-                    </p>
-                  </div>
+            {bootstrap && !bootstrap.envAdminConfigured && !bootstrap.adminClaimed && (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50 p-5 flex items-start gap-3">
+                <ShieldAlert className="h-5 w-5 text-amber-800 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Configuration serveur requise
+                  </h2>
+                  <p className="text-xs text-slate-700 mt-0.5">
+                    L’accès Administrateur National n’est pas encore initialisé. Définissez la variable d’environnement{' '}
+                    <code className="font-mono font-semibold">DMU_ADMIN_PASSCODE</code> côté serveur avant toute administration nationale. Aucune revendication libre n’est autorisée.
+                  </p>
                 </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Mot de passe Administrateur (8 car. min.)
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      minLength={8}
-                      value={adminPassword}
-                      onChange={(e) => setAdminPassword(e.target.value)}
-                      placeholder="Définir un mot de passe robuste"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Confirmer le mot de passe
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      minLength={8}
-                      value={adminConfirm}
-                      onChange={(e) => setAdminConfirm(e.target.value)}
-                      placeholder="Ressaisir le mot de passe"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={claimingAdmin}
-                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors"
-                >
-                  <Lock className="h-3.5 w-3.5" />
-                  {claimingAdmin
-                    ? 'Initialisation...'
-                    : 'Définir le mot de passe Administrateur National et entrer'}
-                </button>
-              </form>
+              </div>
             )}
 
             <div className="rounded-2xl border border-slate-200 bg-white p-7 space-y-6">
@@ -548,7 +397,7 @@ export function LoginPage({
                       required
                       value={identifiant}
                       onChange={(e) => setIdentifiant(e.target.value)}
-                      placeholder="Ex : IMU-BJ-2026-004819 ou MED-CHIC-09"
+                      placeholder="Ex : IMU-BJ-AAAA-XXXXXX ou MED-XXXX-00"
                       className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 font-mono text-sm focus:border-teal-600 focus:outline-none"
                     />
                   </div>
@@ -608,8 +457,23 @@ export function LoginPage({
                       required
                       value={identifiant}
                       onChange={(e) => setIdentifiant(e.target.value)}
-                      placeholder="Ex : IMU-BJ-2026-004819 ou MED-CHIC-09"
+                      placeholder="Ex : IMU-BJ-AAAA-XXXXXX ou MED-XXXX-00"
                       className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 font-mono text-sm focus:border-teal-600 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      Code d’invitation à usage unique (remis par l’administration)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      autoComplete="one-time-code"
+                      value={codeInvitation}
+                      onChange={(e) => setCodeInvitation(e.target.value)}
+                      placeholder="Ex : XXXX-XXXX-XXXX"
+                      className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 font-mono text-sm uppercase tracking-wider focus:border-teal-600 focus:outline-none"
                     />
                   </div>
 

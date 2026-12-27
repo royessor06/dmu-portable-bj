@@ -14,8 +14,8 @@ import {
   UserPlus,
 } from 'lucide-react';
 import {
+  requestServerSignedQr,
   sha256HexClient,
-  signPatientQr,
   verifyQrOffline,
   type OfflineVerificationResult,
 } from '../lib/cryptoDmu';
@@ -32,6 +32,7 @@ interface TriageWorkspaceProps {
   appointments: AppointmentRecord[];
   establishment: string;
   actorName: string;
+  authToken?: string | null;
   isOffline: boolean;
   onCreateEpisode: (episode: CareEpisode, auditActor: string) => Promise<void>;
   onRegisterPatient: (patient: PatientRecord, isNew: boolean) => Promise<void>;
@@ -48,6 +49,7 @@ export function TriageWorkspace({
   appointments,
   establishment,
   actorName,
+  authToken,
   isOffline,
   onCreateEpisode,
   onRegisterPatient,
@@ -134,26 +136,26 @@ export function TriageWorkspace({
           telephone: res.payload.contacts_urgence[0]?.tel || '',
           groupeSanguin: res.payload.patient.groupe_sanguin,
           photoUrl: '',
-          photoHash: res.payload.patient.photo_ref,
+          photoHash: res.payload.patient.photo_ref || '',
           allergies: res.payload.alertes.allergies.map((s) => ({
             substance: s,
             codeCim10: '',
             severite: 'Critique',
           })),
-          pathologies: res.payload.alertes.pathologies.map((s) => ({
+          pathologies: (res.payload.alertes.pathologies || []).map((s) => ({
             libelle: s,
             codeCim10: '',
           })),
           vaccinations: [],
-          traitementsActifs: res.payload.alertes.traitements_actifs.map((s) => ({
+          traitementsActifs: (res.payload.alertes.traitements_actifs || []).map((s) => ({
             medicament: s,
             posologie: 'Actif',
           })),
           contactsUrgence: res.payload.contacts_urgence,
           couverture: {
-            type: (res.payload.couverture.type as 'ARCH') || 'ARCH',
-            numero: res.payload.couverture.numero,
-            statut: 'Actif',
+            type: (res.payload.couverture?.type as 'ARCH' | 'Mutuelle' | 'CNSS' | 'Aucune') || 'Aucune',
+            numero: res.payload.couverture?.numero || '',
+            statut: res.payload.couverture ? 'Actif' : 'Vérification requise',
           },
           antecedentsComplets: [],
           hospitalisations: [],
@@ -166,7 +168,20 @@ export function TriageWorkspace({
   }
 
   async function handleSimulateCardScan(p: PatientRecord) {
-    const signed = await signPatientQr(p);
+    const headers: Record<string, string> = {'Content-Type': 'application/json'};
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const signed = await requestServerSignedQr(p.imu, headers, isOffline);
+    if (!signed) {
+      setVerification({
+        validSignature: false,
+        expired: false,
+        reason:
+          'Aucune carte signée par le serveur n’est disponible hors ligne pour ce patient. Connectez-vous pour signer le QR code.',
+        rawByteSize: 0,
+        verifiedOfflineAt: new Date().toISOString(),
+      });
+      return;
+    }
     await runOfflineVerify(signed.qrString);
   }
 
@@ -609,7 +624,9 @@ export function TriageWorkspace({
                         Couverture &amp; Contact d’urgence
                       </span>
                       <p className="mt-1 text-xs text-slate-800">
-                        {selectedPatient.couverture.type} ({selectedPatient.couverture.numero}) ·{' '}
+                        {selectedPatient.couverture.type !== 'Aucune'
+                          ? `${selectedPatient.couverture.type}${selectedPatient.couverture.numero ? ` (${selectedPatient.couverture.numero})` : ''} · `
+                          : ''}
                         {selectedPatient.contactsUrgence[0]?.nom || '—'} (
                         {selectedPatient.contactsUrgence[0]?.tel || '—'})
                       </p>

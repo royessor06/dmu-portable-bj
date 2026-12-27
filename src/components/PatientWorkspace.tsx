@@ -467,8 +467,9 @@ export function PatientWorkspace({
                       </button>
                       <button
                         type="button"
+                        disabled={!signedQr}
                         onClick={handleDownloadQrPng}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
                       >
                         <Download className="h-3.5 w-3.5" />
                         Télécharger
@@ -551,7 +552,9 @@ export function PatientWorkspace({
                           {signedQr ? (
                             <QrCodeCanvas value={signedQr.qrString} size={92} />
                           ) : (
-                            <div className="h-[92px] w-[92px] bg-slate-100" />
+                            <div className="flex h-[92px] w-[92px] items-center justify-center rounded bg-slate-100 p-1.5 text-center text-[9px] leading-tight text-slate-600">
+                              QR signé indisponible hors ligne
+                            </div>
                           )}
                         </div>
                       </div>

@@ -1,8 +1,21 @@
-import {deflateRaw, inflateRaw} from 'pako';
+import {inflateRaw} from 'pako';
 import type {AuditEventRecord, CareEpisode, PatientRecord, QrPayload, SignedQrArtifact} from '../types/dmu';
 
-const KEYPAIR_STORAGE_KEY = 'dmu_benin_es256_keypair_v1';
+const LEGACY_KEYPAIR_STORAGE_KEY = 'dmu_benin_es256_keypair_v1';
 const PUBLIC_KEYS_CACHE_KEY = 'dmu_benin_server_jwks_v1';
+const SIGNED_QR_CACHE_PREFIX = 'dmu_benin_last_signed_qr_v1:';
+
+// Immediately purge any legacy client-side signing private key left in browser storage
+export function purgeLegacyClientSigningKey(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(LEGACY_KEYPAIR_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+purgeLegacyClientSigningKey();
 
 interface CachedPublicKey {
   kid: string;
@@ -45,10 +58,78 @@ export async function refreshServerPublicKeys(): Promise<CachedPublicKey[]> {
   return getCachedServerPublicKeys();
 }
 
-interface StoredKeyPair {
-  kid: string;
-  publicJwk: JsonWebKey;
-  privateJwk: JsonWebKey;
+export function saveLastSignedQr(patientImu: string, artifact: SignedQrArtifact): void {
+  if (!patientImu || !artifact?.qrString?.startsWith('dmu1:') || !artifact.kid) return;
+  try {
+    localStorage.setItem(
+      `${SIGNED_QR_CACHE_PREFIX}${patientImu.toUpperCase()}`,
+      JSON.stringify(artifact),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLastSignedQr(patientImu: string): SignedQrArtifact | null {
+  if (!patientImu) return null;
+  try {
+    const raw = localStorage.getItem(`${SIGNED_QR_CACHE_PREFIX}${patientImu.toUpperCase()}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SignedQrArtifact;
+    if (!parsed?.qrString?.startsWith('dmu1:') || !parsed.kid || !parsed.payload) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearCachedSignedQrs(): void {
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith(SIGNED_QR_CACHE_PREFIX) || k === LEGACY_KEYPAIR_STORAGE_KEY)) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function requestServerSignedQr(
+  patientImu: string,
+  authHeaders: Record<string, string>,
+  isOffline = false,
+): Promise<SignedQrArtifact | null> {
+  const normalizedImu = patientImu.trim().toUpperCase();
+  if (!normalizedImu) return null;
+
+  if (!isOffline && authHeaders.Authorization) {
+    try {
+      const resp = await fetch('/api/qr/sign', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({patientImu: normalizedImu}),
+      });
+      if (resp.ok) {
+        const artifact = (await resp.json()) as SignedQrArtifact;
+        if (artifact?.qrString?.startsWith('dmu1:') && artifact.kid) {
+          saveLastSignedQr(normalizedImu, artifact);
+          return artifact;
+        }
+      }
+    } catch {
+      // offline or unreachable: fall back strictly to the last server-signed QR
+    }
+  }
+
+  return loadLastSignedQr(normalizedImu);
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -91,65 +172,8 @@ export async function sha256HexClient(input: string): Promise<string> {
     .join('');
 }
 
-export async function getOrCreateSigningKeys(): Promise<StoredKeyPair> {
-  const existing = localStorage.getItem(KEYPAIR_STORAGE_KEY);
-  if (existing) {
-    try {
-      return JSON.parse(existing) as StoredKeyPair;
-    } catch {
-      // regenerate below
-    }
-  }
-
-  const keyPair = await window.crypto.subtle.generateKey(
-    {name: 'ECDSA', namedCurve: 'P-256'},
-    true,
-    ['sign', 'verify'],
-  );
-
-  const publicJwk = await window.crypto.subtle.exportKey('jwk', keyPair.publicKey);
-  const privateJwk = await window.crypto.subtle.exportKey('jwk', keyPair.privateKey);
-  const kidHash = await sha256HexClient(JSON.stringify(publicJwk));
-  const stored: StoredKeyPair = {
-    kid: `bj-dmu-${kidHash.slice(0, 10)}`,
-    publicJwk,
-    privateJwk,
-  };
-  localStorage.setItem(KEYPAIR_STORAGE_KEY, JSON.stringify(stored));
-  return stored;
-}
-
-export function buildQrPayload(patient: PatientRecord): QrPayload {
-  const nowSec = Math.floor(Date.now() / 1000);
-  return {
-    ver: '1.0',
-    typ: 'DMU-BENIN-URGENCE',
-    iss: 'DMU-PORTABLE-BENIN',
-    iat: nowSec,
-    exp: nowSec + 365 * 24 * 3600,
-    sub: patient.imu,
-    patient: {
-      nom: patient.nom,
-      prenom: patient.prenom,
-      date_naissance: patient.dateNaissance,
-      sexe: patient.sexe,
-      groupe_sanguin: patient.groupeSanguin,
-      photo_ref: patient.photoHash.slice(0, 16),
-    },
-    alertes: {
-      allergies: patient.allergies.map((a) => `${a.substance} (${a.codeCim10})`),
-      pathologies: patient.pathologies.map((p) => `${p.libelle} (${p.codeCim10})`),
-      traitements_actifs: patient.traitementsActifs.map((t) => `${t.medicament} — ${t.posologie}`),
-    },
-    contacts_urgence: patient.contactsUrgence,
-    couverture: {
-      type: patient.couverture.type,
-      numero: patient.couverture.numero,
-    },
-  };
-}
-
 interface CompactWirePayload {
+  v?: number;
   s: string;
   i: number;
   e: number;
@@ -158,36 +182,18 @@ interface CompactWirePayload {
   d: string;
   x: 'F' | 'M';
   g: PatientRecord['groupeSanguin'];
-  h: string;
-  a: string[];
-  m: string[];
-  t: string[];
-  u: Array<[string, string, string]>;
-  c: [string, string];
-}
-
-function toCompactWire(payload: QrPayload): CompactWirePayload {
-  return {
-    s: payload.sub,
-    i: payload.iat,
-    e: payload.exp,
-    n: payload.patient.nom,
-    p: payload.patient.prenom,
-    d: payload.patient.date_naissance,
-    x: payload.patient.sexe,
-    g: payload.patient.groupe_sanguin,
-    h: payload.patient.photo_ref.slice(0, 8),
-    a: payload.alertes.allergies,
-    m: payload.alertes.pathologies,
-    t: payload.alertes.traitements_actifs,
-    u: payload.contacts_urgence.slice(0, 2).map((c) => [c.nom, c.tel, c.lien]),
-    c: [payload.couverture.type, payload.couverture.numero],
-  };
+  h?: string;
+  a?: string[];
+  m?: string[];
+  t?: string[];
+  u?: Array<[string, string, string?]>;
+  c?: [string, string];
 }
 
 function fromCompactWire(w: CompactWirePayload): QrPayload {
+  const isV2 = w.v === 2 || (!w.m && !w.t && !w.c && !w.h);
   return {
-    ver: '1.0',
+    ver: isV2 ? '2.0' : '1.0',
     typ: 'DMU-BENIN-URGENCE',
     iss: 'DMU-PORTABLE-BENIN',
     iat: w.i,
@@ -199,62 +205,19 @@ function fromCompactWire(w: CompactWirePayload): QrPayload {
       date_naissance: w.d,
       sexe: w.x,
       groupe_sanguin: w.g,
-      photo_ref: w.h,
+      ...(w.h ? {photo_ref: w.h} : {}),
     },
     alertes: {
       allergies: w.a || [],
-      pathologies: w.m || [],
-      traitements_actifs: w.t || [],
+      ...(w.m && w.m.length > 0 ? {pathologies: w.m} : {}),
+      ...(w.t && w.t.length > 0 ? {traitements_actifs: w.t} : {}),
     },
-    contacts_urgence: (w.u || []).map(([nom, tel, lien]) => ({nom, tel, lien})),
-    couverture: {
-      type: w.c?.[0] || 'ARCH',
-      numero: w.c?.[1] || '',
-    },
-  };
-}
-
-export async function signPatientQr(patient: PatientRecord): Promise<SignedQrArtifact> {
-  const keys = await getOrCreateSigningKeys();
-  const payload = buildQrPayload(patient);
-  const wire = toCompactWire(payload);
-
-  const header = {
-    alg: 'ES256',
-    zip: 'DEF',
-    kid: keys.kid,
-  };
-
-  const encodedHeader = bytesToBase64Url(utf8ToBytes(JSON.stringify(header)));
-  const compressed = deflateRaw(utf8ToBytes(JSON.stringify(wire)), {level: 9});
-  const encodedPayload = bytesToBase64Url(compressed);
-  const signingInput = `${encodedHeader}.${encodedPayload}`;
-
-  const privateKey = await window.crypto.subtle.importKey(
-    'jwk',
-    keys.privateJwk,
-    {name: 'ECDSA', namedCurve: 'P-256'},
-    false,
-    ['sign'],
-  );
-
-  const signatureBuffer = await window.crypto.subtle.sign(
-    {name: 'ECDSA', hash: 'SHA-256'},
-    privateKey,
-    toArrayBuffer(utf8ToBytes(signingInput)),
-  );
-
-  const encodedSig = bytesToBase64Url(new Uint8Array(signatureBuffer));
-  const jws = `${signingInput}.${encodedSig}`;
-  const qrString = `dmu1:${jws}`;
-
-  return {
-    payload,
-    jws,
-    qrString,
-    byteSize: utf8ToBytes(qrString).length,
-    compressedBytes: compressed.length,
-    kid: keys.kid,
+    contacts_urgence: (w.u || []).slice(0, 1).map(([nom, tel, lien]) => ({
+      nom,
+      tel,
+      lien: lien || '',
+    })),
+    ...(w.c ? {couverture: {type: w.c[0] || 'Aucune', numero: w.c[1] || ''}} : {}),
   };
 }
 

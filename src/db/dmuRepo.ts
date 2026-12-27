@@ -3,6 +3,7 @@ import type {DecodedIdToken} from 'firebase-admin/auth';
 import {and, asc, desc, eq, gt, inArray, isNull, or} from 'drizzle-orm';
 import {db} from './index.ts';
 import {
+  accountInvitations,
   appointments,
   auditLogs,
   careEpisodes,
@@ -32,7 +33,7 @@ import {
   users,
   vitalSigns,
 } from './schema.ts';
-import {BOOTSTRAP_NATIONAL_ADMIN_EMAIL, ensureEstablishmentByName, ensureService} from './seed.ts';
+import {ensureEstablishmentByName, ensureService, getBootstrapNationalAdminEmail} from './seed.ts';
 
 export type ActorRole =
   | 'patient'
@@ -96,6 +97,55 @@ export function hashOtpCode(patientImu: string, code: string): string {
     .createHmac('sha256', OTP_HMAC_SECRET)
     .update(`${patientImu.toUpperCase()}:${code.trim()}`)
     .digest('hex');
+}
+
+const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const DEFAULT_INVITE_TTL_HOURS = 48;
+
+function normalizeInvitationCode(code: string): string {
+  return String(code || '')
+    .toUpperCase()
+    .replace(/[\s-]+/g, '');
+}
+
+function generateRawInvitationCode(): string {
+  let raw = '';
+  for (let i = 0; i < 12; i++) {
+    raw += INVITE_ALPHABET[crypto.randomInt(0, INVITE_ALPHABET.length)];
+  }
+  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+function hashInvitationCode(identifiant: string, rawCode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const norm = normalizeInvitationCode(rawCode);
+  const digest = crypto
+    .createHash('sha256')
+    .update(`DMU-INVITE:${salt}:${identifiant.toUpperCase()}:${norm}`)
+    .digest('hex');
+  return `inv1$${salt}$${digest}`;
+}
+
+function verifyInvitationCodeHash(
+  identifiant: string,
+  providedCode: string,
+  storedHash: string,
+): boolean {
+  if (!storedHash.startsWith('inv1$')) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  const norm = normalizeInvitationCode(providedCode);
+  if (norm.length < 8) return false;
+  const actualHex = crypto
+    .createHash('sha256')
+    .update(`DMU-INVITE:${salt}:${identifiant.toUpperCase()}:${norm}`)
+    .digest('hex');
+  const expected = Buffer.from(expectedHex, 'hex');
+  const actual = Buffer.from(actualHex, 'hex');
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
 }
 
 export function hashPassword(plain: string): string {
@@ -277,8 +327,9 @@ export async function resolveFirebaseAuthContext(
       }
     }
 
-    // 2. Auto-bootstrap the designated national admin email if missing
-    if (!userRow && email === BOOTSTRAP_NATIONAL_ADMIN_EMAIL) {
+    // 2. Auto-bootstrap the designated national admin email if configured via env and missing
+    const bootstrapAdminEmail = getBootstrapNationalAdminEmail();
+    if (!userRow && bootstrapAdminEmail && email === bootstrapAdminEmail) {
       const pdsnId = await ensureEstablishmentByName('Ministère de la Santé (PDSN)');
       const svcId = await ensureService(pdsnId, 'Supervision Nationale', 'ADMIN');
       const [created] = await db
@@ -371,70 +422,36 @@ export async function getBootstrapStatus() {
 
     const adminClaimed = Boolean(natRows[0]?.passwordHash);
 
-    const patRows = await db
-      .select({
-        imu: patients.imu,
-        accountActivated: patients.accountActivated,
-        passwordHash: users.passwordHash,
-      })
-      .from(patients)
-      .leftJoin(users, eq(patients.userId, users.id))
-      .orderBy(asc(patients.createdAt))
-      .limit(3);
-
-    const staffRows = await db
-      .select({
-        identifiant: userAssignments.matricule,
-        role: userAssignments.role,
-        establishmentName: establishments.nom,
-        accountActivated: users.accountActivated,
-        passwordHash: users.passwordHash,
-      })
-      .from(userAssignments)
-      .innerJoin(users, eq(userAssignments.userId, users.id))
-      .leftJoin(establishments, eq(userAssignments.establishmentId, establishments.id))
-      .where(eq(userAssignments.actif, true))
-      .orderBy(asc(userAssignments.matricule));
-
-    const directory = [
-      ...patRows.map((p, idx) => ({
-        kind: 'patient' as const,
-        identifiant: p.imu,
-        roleLabel: `Patient pré-enregistré #${idx + 1}`,
-        compteActive: Boolean(p.accountActivated && p.passwordHash),
-      })),
-      ...staffRows
-        .filter((s) => s.role !== 'patient')
-        .map((s) => ({
-          kind: 'staff' as const,
-          identifiant: s.identifiant,
-          roleLabel: ROLE_DISPLAY_PUBLIC[s.role as ActorRole] || s.role,
-          etablissement: s.establishmentName || 'Ministère de la Santé (PDSN)',
-          compteActive: Boolean(
-            (s.accountActivated && s.passwordHash) ||
-              (s.identifiant === 'ADM-NAT-01' && envAdminConfigured),
-          ),
-        })),
-    ];
-
     return {
       envAdminConfigured,
       adminClaimed,
-      needsFirstRunAdminSetup: !envAdminConfigured && !adminClaimed,
-      directory,
+      needsFirstRunAdminSetup: false,
     };
   } catch (err) {
     wrapDbError(err, 'Impossible de lire le statut d’initialisation.');
   }
 }
 
-export async function claimNationalAdmin(motDePasse: string, ip?: string, userAgent?: string) {
-  if (getEnvAdminPasscode().length > 0) {
+export async function claimNationalAdmin(
+  params: {motDePasse: string; setupCode?: string},
+  ip?: string,
+  userAgent?: string,
+) {
+  const envPasscode = getEnvAdminPasscode();
+  if (!envPasscode) {
     throw new DmuRepoError(
-      403,
-      'Le mot de passe Administrateur National est déjà défini par la configuration serveur.',
+      503,
+      'La configuration initiale nécessite la variable serveur DMU_ADMIN_PASSCODE. Aucune revendication libre n’est autorisée.',
     );
   }
+  const setupCode = typeof params.setupCode === 'string' ? params.setupCode.trim() : '';
+  if (!setupCode || !verifyEnvPasscode(setupCode, envPasscode)) {
+    throw new DmuRepoError(
+      403,
+      'Code de configuration serveur invalide.',
+    );
+  }
+  const motDePasse = params.motDePasse;
   if (typeof motDePasse !== 'string' || motDePasse.length < 8) {
     throw new DmuRepoError(
       400,
@@ -557,17 +574,261 @@ export async function checkPreregistered(identifiant: string) {
   }
 }
 
+export async function generateAccountInvitation(
+  ctx: AuthContext,
+  params: {identifiant: string; ttlHours?: number; ipAddress?: string},
+) {
+  if (!['admin_national', 'admin_etablissement'].includes(ctx.role)) {
+    throw new DmuRepoError(
+      403,
+      'Seul un administrateur peut générer un code d’invitation d’activation.',
+    );
+  }
+  const q = String(params.identifiant || '').trim().toUpperCase();
+  if (!q) {
+    throw new DmuRepoError(400, 'Identifiant patient ou matricule requis.');
+  }
+  const ttlHours = Math.min(Math.max(Number(params.ttlHours || DEFAULT_INVITE_TTL_HOURS), 1), 168);
+
+  try {
+    const [pat] = await db
+      .select({
+        id: patients.id,
+        imu: patients.imu,
+        userId: patients.userId,
+        nom: patients.nom,
+        prenom: patients.prenom,
+        registeredEstablishmentId: patients.registeredEstablishmentId,
+        accountActivated: patients.accountActivated,
+        passwordHash: users.passwordHash,
+      })
+      .from(patients)
+      .leftJoin(users, eq(patients.userId, users.id))
+      .where(eq(patients.imu, q))
+      .limit(1);
+
+    let targetUserId: string;
+    let targetKind: 'patient' | 'staff';
+    let targetEstId: string | null;
+    let targetIdentifiant: string;
+    let targetPatientId: string | null = null;
+
+    if (pat) {
+      if (pat.accountActivated && pat.passwordHash) {
+        throw new DmuRepoError(409, 'Ce compte patient est déjà activé.');
+      }
+      if (
+        ctx.role === 'admin_etablissement' &&
+        ctx.establishmentId &&
+        pat.registeredEstablishmentId &&
+        pat.registeredEstablishmentId !== ctx.establishmentId
+      ) {
+        throw new DmuRepoError(
+          403,
+          'Un administrateur d’établissement ne peut inviter que les patients de son établissement.',
+        );
+      }
+      targetKind = 'patient';
+      targetIdentifiant = pat.imu;
+      targetEstId = pat.registeredEstablishmentId || ctx.establishmentId;
+      targetPatientId = pat.id;
+
+      if (!pat.userId) {
+        const [newUser] = await db
+          .insert(users)
+          .values({
+            displayName: `${pat.prenom} ${pat.nom}`.trim() || pat.imu,
+            accountActivated: false,
+            status: 'ACTIVE',
+          })
+          .returning({id: users.id});
+        targetUserId = newUser.id;
+        await db.insert(userAssignments).values({
+          userId: targetUserId,
+          role: 'patient',
+          establishmentId: targetEstId,
+          matricule: pat.imu,
+          actif: true,
+          grantedByUserId: ctx.userId,
+        });
+        await db.update(patients).set({userId: targetUserId}).where(eq(patients.id, pat.id));
+      } else {
+        targetUserId = pat.userId;
+      }
+    } else {
+      const [stf] = await db
+        .select({
+          userId: users.id,
+          identifiant: userAssignments.matricule,
+          role: userAssignments.role,
+          establishmentId: userAssignments.establishmentId,
+          accountActivated: users.accountActivated,
+          passwordHash: users.passwordHash,
+        })
+        .from(userAssignments)
+        .innerJoin(users, eq(userAssignments.userId, users.id))
+        .where(and(eq(userAssignments.matricule, q), eq(userAssignments.actif, true)))
+        .limit(1);
+
+      if (!stf) {
+        throw new DmuRepoError(404, 'Identifiant introuvable ou compte suspendu.');
+      }
+      if (stf.identifiant === 'ADM-NAT-01' && getEnvAdminPasscode().length > 0) {
+        throw new DmuRepoError(
+          403,
+          'L’accès Administrateur National est géré par le secret serveur configuré.',
+        );
+      }
+      if (stf.role === 'admin_national' && ctx.role !== 'admin_national') {
+        throw new DmuRepoError(403, 'Action réservée à l’Administrateur National.');
+      }
+      if (
+        ctx.role === 'admin_etablissement' &&
+        ctx.establishmentId &&
+        stf.establishmentId !== ctx.establishmentId
+      ) {
+        throw new DmuRepoError(
+          403,
+          'Un administrateur d’établissement ne peut inviter que le personnel de son établissement.',
+        );
+      }
+      if (stf.accountActivated && stf.passwordHash) {
+        throw new DmuRepoError(409, 'Ce compte professionnel est déjà activé.');
+      }
+      targetKind = 'staff';
+      targetIdentifiant = stf.identifiant;
+      targetUserId = stf.userId;
+      targetEstId = stf.establishmentId;
+    }
+
+    const rawCode = generateRawInvitationCode();
+    const codeHash = hashInvitationCode(targetIdentifiant, rawCode);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlHours * 3600 * 1000);
+
+    const created = await db.transaction(async (tx) => {
+      await tx
+        .update(accountInvitations)
+        .set({revokedAt: now})
+        .where(
+          and(
+            eq(accountInvitations.identifiant, targetIdentifiant),
+            isNull(accountInvitations.revokedAt),
+            isNull(accountInvitations.usedAt),
+          ),
+        );
+
+      const [inv] = await tx
+        .insert(accountInvitations)
+        .values({
+          userId: targetUserId,
+          identifiant: targetIdentifiant,
+          targetKind,
+          establishmentId: targetEstId,
+          codeHash,
+          issuedByUserId: ctx.userId,
+          expiresAt,
+        })
+        .returning({id: accountInvitations.id});
+
+      await insertAuditLogInTx(tx, {
+        patientId: targetPatientId,
+        patientImu: targetKind === 'patient' ? targetIdentifiant : '',
+        actorUserId: ctx.userId,
+        actorName: ctx.displayName,
+        actorRole: ROLE_DISPLAY_PUBLIC[ctx.role],
+        establishmentId: ctx.establishmentId,
+        establishmentName: ctx.establishment,
+        mode: 'ADMINISTRATION',
+        entityType: 'ACCOUNT_INVITATION',
+        entityId: inv.id,
+        motif: `Génération d’un code d’invitation à usage unique pour ${targetIdentifiant} (${ttlHours}h)`,
+        ipAddress: params.ipAddress,
+      });
+
+      return inv;
+    });
+
+    // Return plaintext invitation code ONCE to the issuing admin; DB stores salted SHA-256 only
+    return {
+      invitation: {
+        id: created.id,
+        identifiant: targetIdentifiant,
+        targetKind,
+        code: rawCode,
+        expiresAt: expiresAt.toISOString(),
+        expiresAtMs: expiresAt.getTime(),
+        ttlHours,
+      },
+    };
+  } catch (err) {
+    wrapDbError(err, 'Impossible de générer le code d’invitation.');
+  }
+}
+
 export async function activatePreregisteredAccount(params: {
   identifiant: string;
+  codeInvitation: string;
   dateNaissance?: string;
   etablissement?: string;
   motDePasse: string;
+  ipAddress?: string;
 }) {
   const q = String(params.identifiant || '').trim().toUpperCase();
+  const codeInvitation = String(params.codeInvitation || '').trim();
+  if (!q) {
+    throw new DmuRepoError(400, 'Identifiant requis.');
+  }
+  if (!codeInvitation || normalizeInvitationCode(codeInvitation).length < 8) {
+    throw new DmuRepoError(
+      400,
+      'Un code d’invitation valide, généré par un administrateur, est obligatoire pour activer votre compte.',
+    );
+  }
   if (typeof params.motDePasse !== 'string' || params.motDePasse.length < 8) {
     throw new DmuRepoError(400, 'Le mot de passe doit contenir au moins 8 caractères.');
   }
+
   try {
+    const now = new Date();
+    const [activeInv] = await db
+      .select()
+      .from(accountInvitations)
+      .where(
+        and(
+          eq(accountInvitations.identifiant, q),
+          isNull(accountInvitations.revokedAt),
+          isNull(accountInvitations.usedAt),
+          gt(accountInvitations.expiresAt, now),
+        ),
+      )
+      .orderBy(desc(accountInvitations.createdAt))
+      .limit(1);
+
+    if (!activeInv || activeInv.attemptsCount >= activeInv.maxAttempts) {
+      throw new DmuRepoError(
+        403,
+        'Code d’invitation invalide, expiré ou déjà utilisé. Demandez un nouveau code à votre administrateur.',
+      );
+    }
+
+    const codeValid = verifyInvitationCodeHash(q, codeInvitation, activeInv.codeHash);
+    if (!codeValid) {
+      // Persist failed-attempt increment outside rollback tx to block brute force
+      const nextAttempts = activeInv.attemptsCount + 1;
+      await db
+        .update(accountInvitations)
+        .set({
+          attemptsCount: nextAttempts,
+          ...(nextAttempts >= activeInv.maxAttempts ? {revokedAt: new Date()} : {}),
+        })
+        .where(eq(accountInvitations.id, activeInv.id));
+      throw new DmuRepoError(
+        403,
+        'Code d’invitation invalide, expiré ou déjà utilisé. Demandez un nouveau code à votre administrateur.',
+      );
+    }
+
     const [pat] = await db
       .select({
         id: patients.id,
@@ -576,6 +837,7 @@ export async function activatePreregisteredAccount(params: {
         dateNaissance: patients.dateNaissance,
         nom: patients.nom,
         prenom: patients.prenom,
+        registeredEstablishmentId: patients.registeredEstablishmentId,
         accountActivated: patients.accountActivated,
         passwordHash: users.passwordHash,
       })
@@ -598,6 +860,25 @@ export async function activatePreregisteredAccount(params: {
         );
       }
       await db.transaction(async (tx) => {
+        const [consumed] = await tx
+          .update(accountInvitations)
+          .set({usedAt: new Date()})
+          .where(
+            and(
+              eq(accountInvitations.id, activeInv.id),
+              isNull(accountInvitations.usedAt),
+              isNull(accountInvitations.revokedAt),
+              gt(accountInvitations.expiresAt, new Date()),
+            ),
+          )
+          .returning({id: accountInvitations.id});
+        if (!consumed) {
+          throw new DmuRepoError(
+            403,
+            'Ce code d’invitation vient déjà d’être utilisé ou révoqué.',
+          );
+        }
+
         let userId = pat.userId;
         if (!userId) {
           const [newUser] = await tx
@@ -613,6 +894,7 @@ export async function activatePreregisteredAccount(params: {
           await tx.insert(userAssignments).values({
             userId,
             role: 'patient',
+            establishmentId: pat.registeredEstablishmentId,
             matricule: pat.imu,
             actif: true,
           });
@@ -630,6 +912,21 @@ export async function activatePreregisteredAccount(params: {
           .update(patients)
           .set({userId, accountActivated: true, updatedAt: new Date()})
           .where(eq(patients.id, pat.id));
+
+        await insertAuditLogInTx(tx, {
+          patientId: pat.id,
+          patientImu: pat.imu,
+          actorUserId: userId,
+          actorName: `${pat.prenom} ${pat.nom}`.trim(),
+          actorRole: 'Patient',
+          establishmentId: pat.registeredEstablishmentId,
+          establishmentName: 'Activation par invitation',
+          mode: 'ADMINISTRATION',
+          entityType: 'ACCOUNT_ACTIVATION',
+          entityId: activeInv.id,
+          motif: `Activation sécurisée du compte patient ${pat.imu} via code d’invitation à usage unique`,
+          ipAddress: params.ipAddress,
+        });
       });
       return {activated: true, identifiant: pat.imu, role: 'patient' as ActorRole};
     }
@@ -637,8 +934,10 @@ export async function activatePreregisteredAccount(params: {
     const [stf] = await db
       .select({
         userId: users.id,
+        displayName: users.displayName,
         identifiant: userAssignments.matricule,
         role: userAssignments.role,
+        establishmentId: userAssignments.establishmentId,
         establishmentName: establishments.nom,
         accountActivated: users.accountActivated,
         passwordHash: users.passwordHash,
@@ -674,14 +973,50 @@ export async function activatePreregisteredAccount(params: {
           'L’établissement sélectionné ne correspond pas à votre affectation enregistrée.',
         );
       }
-      await db
-        .update(users)
-        .set({
-          passwordHash: hashPassword(params.motDePasse),
-          accountActivated: true,
-          updatedAt: new Date(),
-        })
-        .where(eq(users.id, stf.userId));
+      await db.transaction(async (tx) => {
+        const [consumed] = await tx
+          .update(accountInvitations)
+          .set({usedAt: new Date()})
+          .where(
+            and(
+              eq(accountInvitations.id, activeInv.id),
+              isNull(accountInvitations.usedAt),
+              isNull(accountInvitations.revokedAt),
+              gt(accountInvitations.expiresAt, new Date()),
+            ),
+          )
+          .returning({id: accountInvitations.id});
+        if (!consumed) {
+          throw new DmuRepoError(
+            403,
+            'Ce code d’invitation vient déjà d’être utilisé ou révoqué.',
+          );
+        }
+
+        await tx
+          .update(users)
+          .set({
+            passwordHash: hashPassword(params.motDePasse),
+            accountActivated: true,
+            updatedAt: new Date(),
+          })
+          .where(eq(users.id, stf.userId));
+
+        await insertAuditLogInTx(tx, {
+          patientId: null,
+          patientImu: '',
+          actorUserId: stf.userId,
+          actorName: stf.displayName,
+          actorRole: ROLE_DISPLAY_PUBLIC[stf.role as ActorRole],
+          establishmentId: stf.establishmentId,
+          establishmentName: stf.establishmentName || 'Administration',
+          mode: 'ADMINISTRATION',
+          entityType: 'ACCOUNT_ACTIVATION',
+          entityId: activeInv.id,
+          motif: `Activation sécurisée du compte professionnel ${stf.identifiant} via code d’invitation à usage unique`,
+          ipAddress: params.ipAddress,
+        });
+      });
       return {activated: true, identifiant: stf.identifiant, role: stf.role as ActorRole};
     }
 

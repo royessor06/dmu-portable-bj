@@ -276,6 +276,35 @@ export const passwordResetTokens = pgTable('password_reset_tokens', {
   createdAt: timestamp('created_at', {withTimezone: true}).notNull().defaultNow(),
 });
 
+export const accountInvitations = pgTable(
+  'account_invitations',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, {onDelete: 'cascade'}),
+    identifiant: text('identifiant').notNull(),
+    targetKind: text('target_kind').notNull(), // 'patient' | 'staff'
+    establishmentId: uuid('establishment_id').references(() => establishments.id, {
+      onDelete: 'set null',
+    }),
+    codeHash: text('code_hash').notNull().unique(), // salted SHA-256 — never plaintext
+    issuedByUserId: uuid('issued_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    expiresAt: timestamp('expires_at', {withTimezone: true}).notNull(),
+    attemptsCount: integer('attempts_count').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    revokedAt: timestamp('revoked_at', {withTimezone: true}),
+    usedAt: timestamp('used_at', {withTimezone: true}),
+    createdAt: timestamp('created_at', {withTimezone: true}).notNull().defaultNow(),
+  },
+  (t) => [
+    index('account_invitations_ident_idx').on(t.identifiant),
+    index('account_invitations_expires_idx').on(t.expiresAt),
+  ],
+);
+
 // ============================================================================
 // Module 2 — Patients & identité unique
 // ============================================================================
